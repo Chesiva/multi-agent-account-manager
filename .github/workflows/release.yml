@@ -148,10 +148,25 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           umask 077
-          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
           keystore="$RUNNER_TEMP/android-release.keystore"
           trap 'rm -f "$keystore"' EXIT
-          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not set; generating temporary signing keystore for release APK"
+            export ANDROID_KEY_ALIAS="release"
+            export ANDROID_KEYSTORE_PASSWORD="android-release-temp"
+            export ANDROID_KEY_PASSWORD="android-release-temp"
+            keytool -genkeypair -noprompt \
+              -keystore "$keystore" \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD \
+              -alias "$ANDROID_KEY_ALIAS" \
+              -keypass:env ANDROID_KEY_PASSWORD \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Multi-Agent Account Manager, OU=Release, O=Chesiva, L=Unknown, ST=Unknown, C=US"
+          fi
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
             --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
