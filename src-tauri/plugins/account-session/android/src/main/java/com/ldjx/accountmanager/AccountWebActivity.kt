@@ -8,6 +8,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
