@@ -11,13 +11,14 @@ A cross-platform AI assistant multi-account isolation, lightweight protocol chat
 | **Muse · Meta** | Enabled | Isolated sessions, native Noise/Protobuf protocol chat (with media), email detection, quota & extra usage sync |
 | **Hark** | Enabled | Isolated sessions, native protocol chat, system browser PKCE OAuth login, daily/monthly quota sync |
 | **Cue (`cue.im`)** | Enabled | Native RPC + Socket.IO streaming for direct & group chats, Google OAuth via system browser, credit quota sync |
+| **Xiaodou (`doubao.com`)** | Enabled | Pure native protocol chat with SMS / QR / Cookie login and quota sync |
 | **External API / CLI** | Direct & Group | OpenAI-compatible APIs (all platforms) and local CLI agents such as Claude Code / Codex (desktop) |
 
 ---
 
 ## Key Features
 
-- **Native Multi-Account Isolation**: Uses `MULTI_PROFILE` WebViews on Android, separate `WKWebsiteDataStore` UUIDs on macOS/iOS (17+), and separate WebView2 `UserDataFolder`s on Windows.
+- **Native Multi-Account Isolation**: Uses `MULTI_PROFILE` WebViews on Android (with automatic website-theme matching for the top bar), separate `WKWebsiteDataStore` UUIDs on macOS/iOS (17+), and separate WebView2 `UserDataFolder`s on Windows.
 - **Native Lightweight Chat**: Switch Muse/Hark accounts to native protocol chat to save memory and avoid webview overhead, or switch back to WebView anytime.
 - **Multi-Account Group Collaboration**: Mix web accounts, OpenAI APIs, and local CLI agents in one group with **Parallel**, **Review** (Draft → Cross Review → Final Synthesis), and **A2A Relay** (`@mention` routing) modes, plus shared context and skills.
 - **End-to-End Encrypted Sync (`AES-256-GCM`)**:

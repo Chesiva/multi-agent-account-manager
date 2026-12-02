@@ -4,6 +4,7 @@ import "./styles.css";
 import type {
   AccountKey,
   AccountRecord,
+  CommunityQrInfo,
   CueDirectChatRecord,
   DirectUploadAttachment,
   DownloadNoticeEvent,
@@ -207,6 +208,7 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
+  | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string };
 
 let cueStageBusy = false;
@@ -214,6 +216,157 @@ let cueTokenDraft = "";
 let cueStageError = "";
 let cueShowTokenPaste = false;
 let cueDirectSending = false;
+type XiaodouQrState = {
+  uuid: string;
+  token: string;
+  qrDataUrl: string;
+  status: "loading" | "new" | "scanned" | "confirmed" | "expired" | "refused" | "error";
+  message?: string;
+};
+let xiaodouQrState: XiaodouQrState | null = null;
+let xiaodouQrPollTimer: number | null = null;
+let xiaodouQrPollingInflight = false;
+let xiaodouCookieDraft = "";
+let xiaodouLoginTab: "sms" | "qr" | "cookie" = "sms";
+let xiaodouSmsHint = "";
+
+function clearXiaodouAuthDrafts(): void {
+  stopXiaodouQrPolling();
+  xiaodouQrState = null;
+  xiaodouCookieDraft = "";
+  xiaodouSmsHint = "";
+}
+
+function stopXiaodouQrPolling(): void {
+  if (xiaodouQrPollTimer !== null) {
+    window.clearInterval(xiaodouQrPollTimer);
+    xiaodouQrPollTimer = null;
+  }
+  xiaodouQrPollingInflight = false;
+}
+
+async function loadXiaodouQrCode(uuid: string): Promise<void> {
+  stopXiaodouQrPolling();
+  xiaodouQrState = {
+    uuid,
+    token: "",
+    qrDataUrl: "",
+    status: "loading",
+  };
+  rerenderPreservingScroll();
+  try {
+    const res = await invoke<{ token: string; qrDataUrl: string; expireTime: number }>(
+      "start_xiaodou_qr_login",
+      { uuid }
+    );
+    if (xiaodouQrState?.uuid !== uuid) return;
+    xiaodouQrState = {
+      uuid,
+      token: res.token,
+      qrDataUrl: res.qrDataUrl,
+      status: "new",
+    };
+    rerenderPreservingScroll();
+  } catch (err) {
+    if (xiaodouQrState?.uuid !== uuid) return;
+    xiaodouQrState = {
+      uuid,
+      token: "",
+      qrDataUrl: "",
+      status: "error",
+      message: String(err),
+    };
+    rerenderPreservingScroll();
+  }
+}
+
+function ensureXiaodouQrLifecycle(
+  target:
+    | {
+        providerId: ProviderId;
+        uuid: string;
+        account?: AccountRecord;
+      }
+    | null
+): void {
+  const needsQr = Boolean(
+    target &&
+      target.providerId === "xiaodou" &&
+      target.account &&
+      target.account.authState !== "authenticated" &&
+      xiaodouLoginTab === "qr"
+  );
+  if (!needsQr || !target) {
+    stopXiaodouQrPolling();
+    return;
+  }
+  const uuid = target.uuid;
+  if (!xiaodouQrState || xiaodouQrState.uuid !== uuid) {
+    void loadXiaodouQrCode(uuid);
+    return;
+  }
+  if (xiaodouQrState.status !== "new" && xiaodouQrState.status !== "scanned") {
+    stopXiaodouQrPolling();
+    return;
+  }
+  if (xiaodouQrPollTimer !== null) {
+    return;
+  }
+  xiaodouQrPollTimer = window.setInterval(async () => {
+    if (
+      xiaodouQrPollingInflight ||
+      !xiaodouQrState ||
+      xiaodouQrState.uuid !== uuid ||
+      !xiaodouQrState.token ||
+      (xiaodouQrState.status !== "new" && xiaodouQrState.status !== "scanned")
+    ) {
+      return;
+    }
+    xiaodouQrPollingInflight = true;
+    const tok = xiaodouQrState.token;
+    try {
+      const res = await invoke<{
+        status: "new" | "scanned" | "confirmed" | "expired" | "refused" | "error";
+        message?: string | null;
+        snapshot?: ManagerSnapshot | null;
+      }>("poll_xiaodou_qr_login", { uuid, token: tok });
+      if (!xiaodouQrState || xiaodouQrState.uuid !== uuid || xiaodouQrState.token !== tok) {
+        return;
+      }
+      if (res.status === "confirmed") {
+        clearXiaodouAuthDrafts();
+        cueStageError = "";
+        if (res.snapshot) {
+          snapshot = res.snapshot;
+        }
+        rerenderPreservingScroll();
+        return;
+      }
+      const changed =
+        xiaodouQrState.status !== res.status ||
+        (xiaodouQrState.message ?? "") !== (res.message ?? "");
+      xiaodouQrState.status = res.status;
+      if (res.message !== undefined) {
+        xiaodouQrState.message = res.message ?? undefined;
+      }
+      if (res.status === "expired" || res.status === "refused" || res.status === "error") {
+        stopXiaodouQrPolling();
+      }
+      if (changed) {
+        rerenderPreservingScroll();
+      }
+    } catch (err) {
+      stopXiaodouQrPolling();
+      if (xiaodouQrState && xiaodouQrState.uuid === uuid) {
+        xiaodouQrState.status = "error";
+        xiaodouQrState.message = String(err);
+        rerenderPreservingScroll();
+      }
+    } finally {
+      xiaodouQrPollingInflight = false;
+    }
+  }, 2000);
+}
 let harkStageBusy = false;
 let harkStageError = "";
 let directSearchOpen = false;
@@ -238,6 +391,7 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   muse: { src: "/logos/muse.png", fullBleed: true },
   hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
   cue: { src: "/logos/cue.png", fullBleed: true },
+  xiaodou: { src: "/logos/xiaodou.png", fullBleed: true },
 };
 
 const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
@@ -314,7 +468,6 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
 ];
 
-const ICON_EXTERNAL = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>`;
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
@@ -336,6 +489,16 @@ const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
 const ICON_ME = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M20 21a8 8 0 0 0-16 0"/></svg>`;
 const ICON_PLUS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+const ICON_CHAT_BUBBLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`;
+const ICON_CONTACTS_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
+const ICON_POOL_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a15 15 0 0 0 0 18"/><path d="M12.5 3a15 15 0 0 1 0 18"/></svg>`;
+const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
+const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
+const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
+const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
+const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>`;
 const syncingMsgIds = new Set<string>();
 
 const THEME_STORAGE_KEY = "maam_theme_mode";
@@ -362,7 +525,12 @@ function effectiveTheme(): "light" | "dark" {
 }
 
 function applyTheme(): void {
-  document.documentElement.dataset.theme = effectiveTheme();
+  const effective = effectiveTheme();
+  document.documentElement.dataset.theme = effective;
+  void invoke("set_app_theme", {
+    mode: themeMode,
+    effectiveDark: effective === "dark",
+  }).catch(() => {});
 }
 
 function themeLabel(mode: ThemeMode): string {
@@ -405,15 +573,168 @@ let busy = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
 type MobileTab = "messages" | "contacts" | "me";
-let mobileTab: MobileTab = "contacts";
+let mobileTab: MobileTab = "messages";
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
+let mobileMessagesQuery = "";
+let mobileGroupToolsOpen = false;
 const MOBILE_COLLAPSED_GROUPS_KEY = "maam.mobile.collapsedGroups";
-const mobileCollapsedGroups = new Set<string>(loadCollapsedMobileGroups());
+const DESKTOP_COLLAPSED_GROUPS_KEY = "maam.desktop.collapsedGroups";
+const DESKTOP_PINNED_IDS_KEY = "maam.desktop.pinnedIds";
+const DESKTOP_SIDEBAR_LAYOUT_KEY = "maam_desktop_sidebar_layout_v1";
+const DESKTOP_RAIL_DEFAULT_W = 72;
+const DESKTOP_RAIL_MIN_W = 52;
+const DESKTOP_RAIL_MAX_W = 124;
+const DESKTOP_RAIL_COLLAPSE_THRESHOLD = 36;
+const DESKTOP_LIST_DEFAULT_W = 268;
+const DESKTOP_LIST_MIN_W = 180;
+const DESKTOP_LIST_MAX_W = 400;
+const DESKTOP_LIST_COLLAPSE_THRESHOLD = 130;
 
-function loadCollapsedMobileGroups(): string[] {
+type DesktopSidebarLayout = {
+  railVisible: boolean;
+  listVisible: boolean;
+  railWidth: number;
+  listWidth: number;
+};
+
+function loadDesktopSidebarLayout(): DesktopSidebarLayout {
+  const def: DesktopSidebarLayout = {
+    railVisible: true,
+    listVisible: true,
+    railWidth: DESKTOP_RAIL_DEFAULT_W,
+    listWidth: DESKTOP_LIST_DEFAULT_W,
+  };
   try {
-    const raw = localStorage.getItem(MOBILE_COLLAPSED_GROUPS_KEY);
+    const raw = localStorage.getItem(DESKTOP_SIDEBAR_LAYOUT_KEY);
+    if (!raw) return def;
+    const p = JSON.parse(raw) as Partial<DesktopSidebarLayout>;
+    return {
+      railVisible: typeof p.railVisible === "boolean" ? p.railVisible : true,
+      listVisible: typeof p.listVisible === "boolean" ? p.listVisible : true,
+      railWidth:
+        typeof p.railWidth === "number" && Number.isFinite(p.railWidth)
+          ? Math.max(DESKTOP_RAIL_MIN_W, Math.min(DESKTOP_RAIL_MAX_W, Math.round(p.railWidth)))
+          : DESKTOP_RAIL_DEFAULT_W,
+      listWidth:
+        typeof p.listWidth === "number" && Number.isFinite(p.listWidth)
+          ? Math.max(DESKTOP_LIST_MIN_W, Math.min(DESKTOP_LIST_MAX_W, Math.round(p.listWidth)))
+          : DESKTOP_LIST_DEFAULT_W,
+    };
+  } catch {
+    return def;
+  }
+}
+
+let desktopSidebarLayout: DesktopSidebarLayout = loadDesktopSidebarLayout();
+let desktopLayoutAnimTimer: number | null = null;
+let desktopBackendWidthRaf: number | null = null;
+let lastSyncedLeftPaneWidth = -1;
+
+function saveDesktopSidebarLayout(): void {
+  try {
+    localStorage.setItem(DESKTOP_SIDEBAR_LAYOUT_KEY, JSON.stringify(desktopSidebarLayout));
+  } catch {
+  }
+}
+
+function getEffectiveRailWidth(): number {
+  return desktopSidebarLayout.railVisible ? desktopSidebarLayout.railWidth : 0;
+}
+
+function getEffectiveListWidth(): number {
+  return desktopSidebarLayout.listVisible ? desktopSidebarLayout.listWidth : 0;
+}
+
+function getDesktopLeftPaneWidth(): number {
+  return getEffectiveRailWidth() + getEffectiveListWidth();
+}
+
+function syncDesktopLeftPaneWidthToBackend(immediate = false): void {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  const target = getDesktopLeftPaneWidth();
+  const push = () => {
+    desktopBackendWidthRaf = null;
+    if (lastSyncedLeftPaneWidth === target) return;
+    lastSyncedLeftPaneWidth = target;
+    void invoke<void>("set_desktop_left_pane_width", { width: target }).catch(() => {});
+  };
+  if (immediate) {
+    if (desktopBackendWidthRaf !== null) {
+      cancelAnimationFrame(desktopBackendWidthRaf);
+      desktopBackendWidthRaf = null;
+    }
+    push();
+    return;
+  }
+  if (desktopBackendWidthRaf === null) {
+    desktopBackendWidthRaf = requestAnimationFrame(push);
+  }
+}
+
+function applyDesktopSidebarDom(animate = false): void {
+  const shell = document.querySelector<HTMLElement>(".desktop-shell.wx-desktop");
+  if (!shell) return;
+  if (desktopLayoutAnimTimer !== null) {
+    clearTimeout(desktopLayoutAnimTimer);
+    desktopLayoutAnimTimer = null;
+  }
+  if (animate) {
+    shell.classList.add("wx-layout-animating");
+    desktopLayoutAnimTimer = window.setTimeout(() => {
+      shell.classList.remove("wx-layout-animating");
+      desktopLayoutAnimTimer = null;
+    }, 180);
+  } else {
+    shell.classList.remove("wx-layout-animating");
+  }
+
+  const rw = getEffectiveRailWidth();
+  const lw = getEffectiveListWidth();
+  const isMac = snapshot?.platform === "macos";
+  const safePx = isMac ? 78 : 0;
+  const listSearchPl = desktopSidebarLayout.listVisible ? Math.max(10, safePx - rw) : 10;
+  const stageHeaderPl = desktopSidebarLayout.listVisible
+    ? 16
+    : Math.max(16, safePx - rw);
+
+  shell.style.setProperty("--wx-rail-w", `${rw}px`);
+  shell.style.setProperty("--wx-list-w", `${lw}px`);
+  shell.style.setProperty("--wx-list-search-pl", `${listSearchPl}px`);
+  shell.style.setProperty("--wx-stage-header-pl", `${stageHeaderPl}px`);
+
+  const rail = shell.querySelector<HTMLElement>(".wx-rail");
+  if (rail) {
+    rail.classList.toggle("is-collapsed", !desktopSidebarLayout.railVisible);
+    rail.classList.toggle("is-compact", rw > 0 && rw <= 58);
+    rail.classList.toggle("is-wide", rw >= 95);
+  }
+  const railResizer = shell.querySelector<HTMLElement>("#wx-rail-resizer");
+  if (railResizer) {
+    railResizer.style.display = desktopSidebarLayout.railVisible ? "" : "none";
+  }
+
+  const listCol = shell.querySelector<HTMLElement>(".wx-middle-col");
+  if (listCol) {
+    listCol.classList.toggle("is-collapsed", !desktopSidebarLayout.listVisible);
+    listCol.classList.toggle("is-narrow", lw > 0 && lw < 215);
+  }
+  const listResizer = shell.querySelector<HTMLElement>("#wx-list-resizer");
+  if (listResizer) {
+    listResizer.style.display = desktopSidebarLayout.listVisible ? "" : "none";
+  }
+
+  shell.querySelectorAll<HTMLElement>("[data-toggle-desktop-pane='rail']").forEach((btn) => {
+    btn.classList.toggle("active", desktopSidebarLayout.railVisible);
+  });
+  shell.querySelectorAll<HTMLElement>("[data-toggle-desktop-pane='list']").forEach((btn) => {
+    btn.classList.toggle("active", desktopSidebarLayout.listVisible);
+  });
+}
+
+function loadStringSetStorage(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
@@ -422,12 +743,39 @@ function loadCollapsedMobileGroups(): string[] {
   }
 }
 
-function saveCollapsedMobileGroups(): void {
+function saveStringSetStorage(key: string, values: Set<string>): void {
   try {
-    localStorage.setItem(MOBILE_COLLAPSED_GROUPS_KEY, JSON.stringify([...mobileCollapsedGroups]));
+    localStorage.setItem(key, JSON.stringify([...values]));
   } catch {
     // ignore storage errors
   }
+}
+
+const mobileCollapsedGroups = new Set<string>(loadStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY));
+type DesktopTab = "chats" | "contacts" | "pools";
+let desktopTab: DesktopTab = "chats";
+let desktopSearchQuery = "";
+let desktopQuickMenuOpen = false;
+let desktopDrawerOpen = false;
+let groupTargetPopoverOpen = false;
+const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY));
+const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
+
+function canShowDesktopDrawer(): boolean {
+  return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() >= 620;
+}
+
+async function setDesktopDrawerOpen(open: boolean): Promise<void> {
+  desktopDrawerOpen = open;
+  try {
+    await invoke<void>("set_desktop_drawer_open", { open });
+  } catch {
+  }
+  rerenderPreservingScroll();
+}
+
+function saveCollapsedMobileGroups(): void {
+  saveStringSetStorage(MOBILE_COLLAPSED_GROUPS_KEY, mobileCollapsedGroups);
 }
 
 function resolveElementProviderId(el: HTMLElement | null, fallback: ProviderId): ProviderId {
@@ -460,7 +808,69 @@ let lastRenderedUpdateStage: string | null = null;
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
 let downloadToastTimer: number | undefined;
+let lastDesktopNoticeText: string | null = null;
+let desktopNoticeTimer: number | undefined;
+let desktopNoticeHovering = false;
 let draggingAccountUuid: string | null = null;
+
+function clearDesktopNoticeTimer(): void {
+  if (desktopNoticeTimer !== undefined) {
+    window.clearTimeout(desktopNoticeTimer);
+    desktopNoticeTimer = undefined;
+  }
+}
+
+function dismissDesktopNoticeNow(): void {
+  clearDesktopNoticeTimer();
+  desktopNoticeHovering = false;
+  lastDesktopNoticeText = null;
+  if (snapshot?.notice) {
+    snapshot = { ...snapshot, notice: null };
+    rerenderPreservingScroll();
+  }
+  void invoke("dismiss_notice").catch(() => {});
+}
+
+function scheduleDesktopNoticeDismiss(text: string): void {
+  clearDesktopNoticeTimer();
+  const isErr = /fail|error|invalid|denied|unable|expired|timeout|timed out|失败|错误|异常|拒绝|无法|失效|超时/i.test(text);
+  const delayMs = isErr ? 5000 : 2800;
+  desktopNoticeTimer = window.setTimeout(() => {
+    desktopNoticeTimer = undefined;
+    if (desktopNoticeHovering) return;
+    if (snapshot?.notice?.trim() === text) {
+      dismissDesktopNoticeNow();
+    }
+  }, delayMs);
+}
+
+function syncDesktopNoticeAutoDismiss(state: ManagerSnapshot): void {
+  const cur = state.notice?.trim() || null;
+  if (!cur) {
+    clearDesktopNoticeTimer();
+    desktopNoticeHovering = false;
+    lastDesktopNoticeText = null;
+    return;
+  }
+  if (cur !== lastDesktopNoticeText) {
+    lastDesktopNoticeText = cur;
+    desktopNoticeHovering = false;
+    scheduleDesktopNoticeDismiss(cur);
+  }
+}
+
+function renderDesktopNoticeToast(state: ManagerSnapshot): string {
+  const text = state.notice?.trim();
+  if (!text) return "";
+  const isErr = /fail|error|invalid|denied|unable|expired|timeout|timed out|失败|错误|异常|拒绝|无法|失效|超时/i.test(text);
+  return `
+    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}" role="status" aria-live="polite">
+      <span class="wx-top-toast-dot" aria-hidden="true"></span>
+      <span class="wx-top-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
+      <button id="dismiss-notice-btn" class="wx-top-toast-close" type="button" title="Dismiss" aria-label="Dismiss">×</button>
+    </div>
+  `;
+}
 
 function clearDownloadToastTimer(): void {
   if (downloadToastTimer !== undefined) {
@@ -501,6 +911,1135 @@ const updateState: {
 };
 
 const scrollOffsets: Record<string, number> = {};
+
+function toggleDesktopPin(itemId: string): void {
+  if (desktopPinnedIds.has(itemId)) {
+    desktopPinnedIds.delete(itemId);
+  } else {
+    desktopPinnedIds.add(itemId);
+  }
+  saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+}
+
+function toggleDesktopCollapsedGroup(groupKey: string): void {
+  if (desktopCollapsedGroups.has(groupKey)) {
+    desktopCollapsedGroups.delete(groupKey);
+  } else {
+    desktopCollapsedGroups.add(groupKey);
+  }
+  saveStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY, desktopCollapsedGroups);
+}
+
+type AccountPresenceState = "online" | "low" | "limited" | "offline" | "unknown";
+
+function resolveAccountPresence(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): {
+  state: AccountPresenceState;
+  label: string;
+  resetText: string;
+} {
+  const pageError = findAccountPageError(state, acc);
+  if (acc.authState === "logged_out" || Boolean(pageError)) {
+    return {
+      state: "offline",
+      label: pageError ? "Error" : "Re-login",
+      resetText: "",
+    };
+  }
+  const quotaState = resolveQuotaState(acc);
+  const resetText = formatShortResetText(acc.quotaDetail?.planSubtext ?? null);
+  if (quotaState.status === "critical") {
+    return {
+      state: "limited",
+      label: quotaState.label || "Limited",
+      resetText,
+    };
+  }
+  if (quotaState.status === "low") {
+    return {
+      state: "low",
+      label: quotaState.label || "Low",
+      resetText,
+    };
+  }
+  if (acc.authState === "authenticated") {
+    return {
+      state: "online",
+      label: "Online",
+      resetText,
+    };
+  }
+  return {
+    state: "unknown",
+    label: "Checking",
+    resetText,
+  };
+}
+
+function renderPresencePip(presence: { state: AccountPresenceState; label: string; resetText: string }): string {
+  const title = presence.resetText
+    ? `${presence.label} · ${presence.resetText}`
+    : presence.label;
+  if (presence.state === "limited") {
+    return `<span class="wx-presence-dot limited" title="${escapeHtml(title)}">L</span>`;
+  }
+  if (presence.state === "offline") {
+    return `<span class="wx-presence-dot offline" title="${escapeHtml(title)}">!</span>`;
+  }
+  if (presence.state === "low") {
+    return `<span class="wx-presence-dot low" title="${escapeHtml(title)}"></span>`;
+  }
+  if (presence.state === "online") {
+    return `<span class="wx-presence-dot online" title="${escapeHtml(title)}"></span>`;
+  }
+  return `<span class="wx-presence-dot unknown" title="${escapeHtml(title)}"></span>`;
+}
+
+function renderGroupAvatarGrid(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  sizeClass = ""
+): string {
+  const members = group.members.slice(0, 4);
+  if (members.length === 0) {
+    return `<div class="wx-group-grid-empty ${sizeClass}">G</div>`;
+  }
+  const cells = members
+    .map((m) => {
+      const meta = resolveMemberMeta(state, m);
+      if (meta.acc?.avatarUrl) {
+        return `<span class="wx-gg-cell"><img src="${escapeHtml(meta.acc.avatarUrl)}" alt="" /></span>`;
+      }
+      const ch = Array.from((meta.alias || "A").trim())[0] || "A";
+      const pid = m.providerId;
+      const tone =
+        pid === "cue"
+          ? "cue"
+          : pid === "hark"
+            ? "hark"
+            : pid === "muse"
+              ? "muse"
+              : pid === "xiaodou"
+                ? "xiaodou"
+                : pid === "api" || pid === "cli"
+                  ? "ext"
+                  : "default";
+      return `<span class="wx-gg-cell ${tone}">${escapeHtml(ch.toUpperCase())}</span>`;
+    })
+    .join("");
+  return `<div class="wx-group-grid count-${members.length} ${sizeClass}">${cells}</div>`;
+}
+
+async function openCommunityModal(force = false): Promise<void> {
+  await setModal({ kind: "community", loading: true, data: null });
+  try {
+    const data = await invoke<CommunityQrInfo>("get_community_qr", { force });
+    if (modal.kind === "community") {
+      modal = { kind: "community", loading: false, data };
+      rerenderPreservingScroll();
+    }
+  } catch (err) {
+    if (modal.kind === "community") {
+      modal = { kind: "community", loading: false, data: null, error: String(err) };
+      rerenderPreservingScroll();
+    }
+  }
+}
+
+function renderDesktopLeftRail(state: ManagerSnapshot): string {
+  const enabledProviders = new Set(state.providers.filter((p) => p.enabled).map((p) => p.id));
+  const anyGroupNeedsAuth = state.groupChats.some(groupHasNeedsAuth);
+  const needsAuthCount = state.accounts.filter(
+    (a) =>
+      enabledProviders.has(a.providerId) &&
+      (a.authState === "logged_out" || Boolean(findAccountPageError(state, a)))
+  ).length;
+  const badgeCount = (anyGroupNeedsAuth ? 1 : 0) + needsAuthCount;
+  const poolCount = (state.proxyPools ?? []).length;
+
+  return `
+    <aside class="wx-rail">
+      <div class="wx-rail-drag-spacer" data-wx-drag="1"></div>
+      <div class="wx-rail-brand" data-wx-drag="1" title="Multi-Agent Account Manager">
+        <img src="/logos/app-logo.svg" alt="Multi-Agent Account Manager" class="wx-rail-brand-img" draggable="false" />
+      </div>
+      <nav class="wx-rail-nav" aria-label="Main Navigation">
+        <button class="wx-rail-btn ${desktopTab === "chats" ? "active" : ""}" data-desktop-tab="chats" title="Chats" type="button">
+          <span class="wx-rail-icon">
+            ${ICON_CHAT_BUBBLE}
+            ${badgeCount > 0 ? `<span class="wx-badge-dot">${badgeCount > 99 ? "99+" : badgeCount}</span>` : ""}
+          </span>
+          <span class="wx-rail-label">Chats</span>
+        </button>
+        <button class="wx-rail-btn ${desktopTab === "contacts" ? "active" : ""}" data-desktop-tab="contacts" title="Contacts (AI Providers & Accounts)" type="button">
+          <span class="wx-rail-icon">${ICON_CONTACTS_RAIL}</span>
+          <span class="wx-rail-label">Contacts</span>
+        </button>
+        <button class="wx-rail-btn ${desktopTab === "pools" ? "active" : ""}" data-desktop-tab="pools" title="Proxy Pool Routing" type="button">
+          <span class="wx-rail-icon">
+            ${ICON_POOL_RAIL}
+            ${poolCount > 0 ? `<span class="wx-rail-count-pill">${poolCount}</span>` : ""}
+          </span>
+          <span class="wx-rail-label">Proxies</span>
+        </button>
+      </nav>
+      <div class="wx-rail-footer">
+        <button id="sync-btn" class="wx-rail-util-btn" title="Encrypted Sync" type="button">
+          ${ICON_SYNC}
+          <span>Sync</span>
+        </button>
+        <button id="theme-toggle-btn" class="wx-rail-util-btn" title="Theme: ${themeLabel(themeMode)} (click to switch)" type="button">
+          ${themeIcon(themeMode)}
+          <span>${themeLabel(themeMode)}</span>
+        </button>
+        <button id="check-update-btn" class="wx-rail-util-btn ${updateState.result?.hasUpdate ? "has-update" : ""}" title="${updateState.result?.hasUpdate ? `New version v${escapeHtml(updateState.result.latestVersion)} (click to update)` : "Check for updates"}" type="button">
+          ${ICON_UPDATE}
+          <span>${updateState.result?.hasUpdate ? "New" : "Update"}</span>
+          ${updateState.result?.hasUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}
+        </button>
+        <button id="community-btn" class="wx-rail-util-btn" title="Join Community · QQ 1134249277" type="button">
+          ${ICON_COMMUNITY}
+          <span>Community</span>
+        </button>
+        <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : "Tray & global shortcut settings"}" type="button">
+          ${ICON_SETTINGS}
+          <span>Settings</span>
+          ${state.globalShortcutError ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
+        </button>
+      </div>
+    </aside>
+    <div id="wx-rail-resizer" class="wx-col-resizer wx-rail-resizer" title="Drag to resize rail (double-click to reset)"></div>
+  `;
+}
+
+function renderDesktopPaneToggleGroup(): string {
+  return `
+    <div class="wx-pane-toggle-group" role="group" aria-label="Sidebar controls">
+      <button class="wx-pane-toggle-btn ${desktopSidebarLayout.railVisible ? "active" : ""}" data-toggle-desktop-pane="rail" title="${desktopSidebarLayout.railVisible ? "Collapse navigation rail" : "Expand navigation rail"}" type="button">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="8.5" y1="3" x2="8.5" y2="21"/></svg>
+        <span>Rail</span>
+      </button>
+      <button class="wx-pane-toggle-btn ${desktopSidebarLayout.listVisible ? "active" : ""}" data-toggle-desktop-pane="list" title="${desktopSidebarLayout.listVisible ? "Collapse list pane" : "Expand list pane"}" type="button">
+        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="11.5" y1="3" x2="11.5" y2="21"/></svg>
+        <span>List</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderDesktopQuickMenu(state: ManagerSnapshot): string {
+  if (!desktopQuickMenuOpen) return "";
+  const enabledProviders = state.providers.filter((p) => p.enabled);
+  return `
+    <div id="desktop-quick-backdrop" class="wx-plus-backdrop"></div>
+    <div class="wx-plus-menu" role="menu">
+      <button class="wx-plus-item" data-desktop-quick-action="create-group" type="button">
+        <span class="wx-plus-icon">${ICON_GROUP}</span>
+        <span>New AI Group Chat</span>
+      </button>
+      <div class="wx-plus-divider"></div>
+      ${enabledProviders
+        .map(
+          (p) => `
+        <button class="wx-plus-item" data-desktop-quick-add="${escapeHtml(p.id)}" type="button">
+          <span class="wx-plus-icon">${renderProviderLogo(p, "wx-plus-logo")}</span>
+          <span>Add ${escapeHtml(p.shortName)} Account</span>
+        </button>
+      `
+        )
+        .join("")}
+      <div class="wx-plus-divider"></div>
+      <button class="wx-plus-item" data-desktop-quick-action="external" type="button">
+        <span class="wx-plus-icon">${ICON_CONTACTS}</span>
+        <span>Manage API / CLI</span>
+      </button>
+      <button class="wx-plus-item" data-desktop-quick-action="proxy-pool" type="button">
+        <span class="wx-plus-icon">${ICON_POOL_RAIL}</span>
+        <span>Manage Proxy Pools</span>
+      </button>
+      <button class="wx-plus-item" data-desktop-quick-action="sync" type="button">
+        <span class="wx-plus-icon">${ICON_SYNC}</span>
+        <span>Encrypted Sync</span>
+      </button>
+    </div>
+  `;
+}
+
+function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
+  const providerMap = new Map(state.providers.map((p) => [p.id, p]));
+  const directChatMap = new Map<string, CueDirectChatRecord>();
+  for (const dc of state.cueDirectChats ?? []) {
+    directChatMap.set(`${dc.providerId ?? "cue"}:${dc.accountUuid}`, dc);
+  }
+  const q = query.trim().toLowerCase();
+
+  type ChatEntry = {
+    id: string;
+    pinned: boolean;
+    active: boolean;
+    orderRank: number;
+    timeMs: number;
+    html: string;
+  };
+
+  const entries: ChatEntry[] = [];
+
+  for (const g of state.groupChats) {
+    const memberNames = g.members
+      .map((m) => resolveMemberMeta(state, m).alias)
+      .join(" ");
+    if (
+      q &&
+      !g.name.toLowerCase().includes(q) &&
+      !memberNames.toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    const lastMsg = g.messages[g.messages.length - 1];
+    const lastTs = lastMsg?.createdAtMs ?? g.createdAtMs;
+    const rawPreview = lastMsg
+      ? lastMsg.content.trim()
+        ? `${lastMsg.senderName || (lastMsg.role === "user" ? "Me" : "AI")}: ${lastMsg.content.trim()}`
+        : lastMsg.media && lastMsg.media.length > 0
+          ? `${lastMsg.senderName || "AI"}: [Attachment ${lastMsg.media.length}]`
+          : `${g.members.length} members`
+      : `${g.members.length} AI members · Click to open`;
+    const active = viewMode === "groups" && state.activeGroupId === g.id;
+    const needsAuth = groupHasNeedsAuth(g);
+    const id = `group:${g.id}`;
+    const pinned = desktopPinnedIds.has(id);
+
+    entries.push({
+      id,
+      pinned,
+      active,
+      orderRank: 0,
+      timeMs: lastTs,
+      html: `
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+          <div class="wx-chat-avatar wx-group-avatar-wrap">
+            ${renderGroupAvatarGrid(state, g)}
+            ${needsAuth ? `<span class="wx-presence-dot offline" title="Some members need re-auth">!</span>` : ""}
+          </div>
+          <div class="wx-chat-body">
+            <div class="wx-chat-top">
+              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-brand-tag group">Group(${g.members.length})</span>
+              <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
+            </div>
+            <div class="wx-chat-sub">
+              <span class="wx-chat-preview">${escapeHtml(rawPreview)}</span>
+              <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? "Unpin" : "Pin"}" type="button">${pinned ? "Pinned" : "Pin"}</button>
+            </div>
+          </div>
+        </div>
+      `,
+    });
+  }
+
+  for (const acc of state.accounts) {
+    const prov = providerMap.get(acc.providerId);
+    if (!prov || !prov.enabled) continue;
+    const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
+    const lastDirect = directChat?.messages[directChat.messages.length - 1];
+    const pageError = findAccountPageError(state, acc);
+    const quotaState = resolveQuotaState(acc);
+    if (
+      q &&
+      !acc.alias.toLowerCase().includes(q) &&
+      !prov.name.toLowerCase().includes(q) &&
+      !prov.shortName.toLowerCase().includes(q) &&
+      !(acc.proxyUrl ?? "").toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
+    const switching = isSameKey(effectiveSwitchingKey(state), acc);
+    const lightweight = usesNativeDirectStage(acc);
+    const presence = resolveAccountPresence(state, acc);
+    const id = `acc:${acc.providerId}:${acc.uuid}`;
+    const pinned = desktopPinnedIds.has(id);
+    const isAlertSub = presence.state === "offline" || presence.state === "limited";
+    let preview = lightweight ? "⚡ Lightweight chat" : "Isolated web session";
+    if (presence.state === "offline") {
+      preview = pageError || "Session expired; sign in again";
+    } else if (presence.state === "limited") {
+      preview = `Limited${presence.resetText ? ` · ${presence.resetText}` : ""}`;
+    } else if (lastDirect) {
+      preview = lastDirect.content.trim()
+        ? `${lastDirect.role === "user" ? "Me: " : ""}${lastDirect.content.trim()}`
+        : `[Attachment ${lastDirect.media?.length ?? 1}]`;
+    } else if (acc.quotaText) {
+      preview = acc.quotaText;
+    }
+    const timeMs = lastDirect?.createdAtMs ?? acc.createdAtMs;
+    const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
+    const pct =
+      presence.state === "limited"
+        ? 100
+        : typeof acc.quotaPercent === "number"
+          ? Math.max(0, Math.min(100, acc.quotaPercent))
+          : null;
+    const quotaClass = presence.state === "limited" ? "limited" : quotaState.status;
+
+    entries.push({
+      id,
+      pinned,
+      active,
+      orderRank: 1,
+      timeMs,
+      html: `
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+          <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
+            ${acc.avatarUrl ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
+            <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
+            ${renderPresencePip(presence)}
+          </div>
+          <div class="wx-chat-body">
+            <div class="wx-chat-top">
+              <span class="wx-chat-name">${escapeHtml(acc.alias)}</span>
+              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(prov.shortName)}${lightweight ? " ⚡Proto" : " · Web"}</span>
+              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+            </div>
+            <div class="wx-chat-sub">
+              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              ${
+                pct !== null
+                  ? `<span class="wx-mini-quota ${quotaClass}" title="${presence.state === "limited" ? "Limit reached" : `${pct}% remaining`}"><i style="width:${pct}%"></i></span>`
+                  : ""
+              }
+              <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? "Unpin" : "Pin"}" type="button">${pinned ? "Pinned" : "Pin"}</button>
+            </div>
+          </div>
+        </div>
+      `,
+    });
+  }
+
+  for (const ext of state.externalAgents ?? []) {
+    const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+    if (
+      q &&
+      !ext.name.toLowerCase().includes(q) &&
+      !(ext.model || "").toLowerCase().includes(q) &&
+      !(ext.command || "").toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    const directChat = directChatMap.get(`${pid}:${ext.id}`);
+    const lastDirect = directChat?.messages[directChat.messages.length - 1];
+    const active =
+      viewMode === "provider" &&
+      state.activeAccount?.providerId === pid &&
+      state.activeAccount?.uuid === ext.id;
+    const id = `ext:${ext.id}`;
+    const pinned = desktopPinnedIds.has(id);
+    const preview = lastDirect?.content.trim()
+      ? `${lastDirect.role === "user" ? "Me: " : ""}${lastDirect.content.trim()}`
+      : ext.kind === "openai_api"
+        ? ext.model || ext.baseUrl || "OpenAI API"
+        : [ext.command, ...ext.args].join(" ") || "Local CLI";
+    const timeMs = lastDirect?.createdAtMs ?? ext.createdAtMs;
+    const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
+
+    entries.push({
+      id,
+      pinned,
+      active,
+      orderRank: 2,
+      timeMs,
+      html: `
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}">
+          <div class="wx-chat-avatar wx-ext-avatar">
+            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            ${active ? `<span class="wx-online-pip"></span>` : ""}
+          </div>
+          <div class="wx-chat-body">
+            <div class="wx-chat-top">
+              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+            </div>
+            <div class="wx-chat-sub">
+              <span class="wx-chat-preview">${escapeHtml(preview)}</span>
+              <button class="wx-pin-btn ${pinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(id)}" title="${pinned ? "Unpin" : "Pin"}" type="button">${pinned ? "Pinned" : "Pin"}</button>
+            </div>
+          </div>
+        </div>
+      `,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (a.orderRank !== b.orderRank) return a.orderRank - b.orderRank;
+    if (a.orderRank === 0) return b.timeMs - a.timeMs;
+    return 0;
+  });
+
+  if (entries.length === 0) {
+    return `
+      <div class="wx-empty-col">
+        <div class="wx-empty-text">${q ? "No matching chats or accounts" : "No accounts or groups yet"}</div>
+        <div class="wx-empty-actions">
+          <button class="wx-pill-btn primary" data-desktop-quick-action="create-group" type="button">+ New Group</button>
+          <button class="wx-pill-btn" data-desktop-quick-add="cue" type="button">+ Add Account</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return `<div class="wx-chat-list">${entries.map((e) => e.html).join("")}</div>`;
+}
+
+function renderDesktopContactsTab(
+  state: ManagerSnapshot,
+  provider: ProviderInfo,
+  query: string
+): string {
+  const q = query.trim().toLowerCase();
+  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const canReorder =
+    modal.kind === "none" && state.conflicts.length === 0 && !busy;
+
+  const sectionsHtml = enabledProviders
+    .map((p) => {
+      const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
+      const filtered = q
+        ? pAccounts.filter(
+            (a) =>
+              a.alias.toLowerCase().includes(q) ||
+              p.name.toLowerCase().includes(q) ||
+              p.shortName.toLowerCase().includes(q) ||
+              (a.proxyUrl ?? "").toLowerCase().includes(q)
+          )
+        : pAccounts;
+      if (q && filtered.length === 0 && !p.name.toLowerCase().includes(q)) {
+        return "";
+      }
+      const groupKey = `provider:${p.id}`;
+      const collapsed = !q && desktopCollapsedGroups.has(groupKey);
+      const isSelectedProv = p.id === provider.id;
+
+      return `
+        <div class="wx-contact-section ${isSelectedProv ? "current-prov" : ""}">
+          <div class="wx-group-head" data-toggle-desktop-group="${escapeHtml(groupKey)}">
+            <span class="wx-chevron">${collapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
+            <span class="wx-group-logo-wrap">${renderProviderLogo(p, "wx-group-logo")}</span>
+            <span class="wx-group-title">${escapeHtml(p.name)}</span>
+            <span class="wx-group-count">${filtered.length}</span>
+            <button class="wx-group-add-btn" data-desktop-add-provider="${escapeHtml(p.id)}" title="Add ${escapeHtml(p.shortName)} account" type="button">${ICON_PLUS}</button>
+          </div>
+          ${
+            collapsed
+              ? ""
+              : `<div class="wx-contact-items">
+                  ${
+                    filtered.length === 0
+                      ? `<div class="wx-contact-empty" data-desktop-add-provider="${escapeHtml(p.id)}">Click to add your first ${escapeHtml(p.shortName)} account</div>`
+                      : filtered
+                          .map((acc) => {
+                            const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
+                            const switching = isSameKey(effectiveSwitchingKey(state), acc);
+                            const quotaState = resolveQuotaState(acc);
+                            const pageError = findAccountPageError(state, acc);
+                            const presence = resolveAccountPresence(state, acc);
+                            const isAlertSub = presence.state === "offline" || presence.state === "limited";
+                            const pct =
+                              presence.state === "limited"
+                                ? 100
+                                : typeof acc.quotaPercent === "number"
+                                  ? Math.max(0, Math.min(100, acc.quotaPercent))
+                                  : null;
+                            const quotaClass = presence.state === "limited" ? "limited" : quotaState.status;
+                            const poolName = (state.proxyPools ?? []).find(
+                              (pl) => pl.id === acc.proxyPoolId
+                            )?.name;
+                            const statusSub =
+                              presence.state === "offline"
+                                ? pageError || "Re-login"
+                                : presence.state === "limited"
+                                  ? `Limited${presence.resetText ? ` · ${presence.resetText}` : ""}`
+                                  : acc.quotaText || "";
+                            const subParts = [
+                              statusSub,
+                              poolName ? `Pool:${poolName}` : acc.proxyUrl ? "Proxy" : "",
+                              usesNativeDirectStage(acc) ? "⚡Proto" : "Web",
+                            ].filter(Boolean);
+                            return `
+                              <div class="wx-contact-row account-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${isSelectedProv && canReorder ? `draggable="true"` : ""}>
+                                <div class="wx-contact-avatar ${isAlertSub ? "warn" : ""}">
+                                  ${acc.avatarUrl ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
+                                  ${renderPresencePip(presence)}
+                                </div>
+                                <div class="wx-contact-meta">
+                                  <div class="wx-contact-name-row">
+                                    <span class="wx-contact-name">${escapeHtml(acc.alias)}</span>
+                                    ${pct !== null ? `<span class="wx-mini-quota ${quotaClass}"><i style="width:${pct}%"></i></span>` : ""}
+                                  </div>
+                                  <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || "Click to open")}</div>
+                                </div>
+                                <div class="wx-row-ops row-ops">
+                                  <button class="wx-row-op-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" title="Edit" type="button">${ICON_EDIT}</button>
+                                  <button class="wx-row-op-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="Remove" type="button">${ICON_TRASH}</button>
+                                </div>
+                              </div>
+                            `;
+                          })
+                          .join("")
+                  }
+                </div>`
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  const extAgents = (state.externalAgents ?? []).filter(
+    (e) =>
+      !q ||
+      e.name.toLowerCase().includes(q) ||
+      (e.model || "").toLowerCase().includes(q) ||
+      (e.command || "").toLowerCase().includes(q)
+  );
+  const extCollapsed = !q && desktopCollapsedGroups.has("ext:all");
+  const extSectionHtml = `
+    <div class="wx-contact-section">
+      <div class="wx-group-head" data-toggle-desktop-group="ext:all">
+        <span class="wx-chevron">${extCollapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
+        <span class="wx-group-icon-pill ext">AI</span>
+        <span class="wx-group-title">API / CLI Agents</span>
+        <span class="wx-group-count">${extAgents.length}</span>
+        <button class="wx-group-add-btn" data-desktop-quick-action="external" title="Manage API / CLI" type="button">${ICON_EDIT}</button>
+      </div>
+      ${
+        extCollapsed
+          ? ""
+          : `<div class="wx-contact-items">
+              ${
+                extAgents.length === 0
+                  ? `<div class="wx-contact-empty" data-desktop-quick-action="external">Click to add OpenAI API or Local CLI</div>`
+                  : extAgents
+                      .map((e) => {
+                        const pid: ProviderId = e.kind === "openai_api" ? "api" : "cli";
+                        const active =
+                          viewMode === "provider" &&
+                          state.activeAccount?.providerId === pid &&
+                          state.activeAccount?.uuid === e.id;
+                        return `
+                          <div class="wx-contact-row ${active ? "active" : ""}" data-desktop-ext-id="${escapeHtml(e.id)}">
+                            <div class="wx-contact-avatar wx-ext-avatar">
+                              <span>${escapeHtml(Array.from(e.name.trim())[0] || "A")}</span>
+                              ${active ? `<span class="wx-online-pip"></span>` : ""}
+                            </div>
+                            <div class="wx-contact-meta">
+                              <div class="wx-contact-name-row">
+                                <span class="wx-contact-name">${escapeHtml(e.name)}</span>
+                                <span class="wx-brand-tag ext">${e.kind === "openai_api" ? "API" : "CLI"}</span>
+                              </div>
+                              <div class="wx-contact-sub">${escapeHtml(e.kind === "openai_api" ? e.model || e.baseUrl : [e.command, ...e.args].join(" "))}</div>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")
+              }
+            </div>`
+      }
+    </div>
+  `;
+
+  const matchedGroups = state.groupChats.filter(
+    (g) => !q || g.name.toLowerCase().includes(q)
+  );
+  const groupsCollapsed = !q && desktopCollapsedGroups.has("groups:all");
+  const groupsSectionHtml = `
+    <div class="wx-contact-section">
+      <div class="wx-group-head" data-toggle-desktop-group="groups:all">
+        <span class="wx-chevron">${groupsCollapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
+        <span class="wx-group-icon-pill group">${ICON_GROUP}</span>
+        <span class="wx-group-title">Multi-AI Group Chats</span>
+        <span class="wx-group-count">${matchedGroups.length}</span>
+        <button class="wx-group-add-btn" data-desktop-quick-action="create-group" title="New group chat" type="button">${ICON_PLUS}</button>
+      </div>
+      ${
+        groupsCollapsed
+          ? ""
+          : `<div class="wx-contact-items">
+              ${
+                matchedGroups.length === 0
+                  ? `<div class="wx-contact-empty" data-desktop-quick-action="create-group">Click to start your first multi-AI group chat</div>`
+                  : matchedGroups
+                      .map((g) => {
+                        const active = viewMode === "groups" && state.activeGroupId === g.id;
+                        return `
+                          <div class="wx-contact-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+                            <div class="wx-contact-avatar wx-group-avatar-wrap">
+                              ${renderGroupAvatarGrid(state, g, "mini")}
+                            </div>
+                            <div class="wx-contact-meta">
+                              <div class="wx-contact-name-row">
+                                <span class="wx-contact-name">${escapeHtml(g.name)}</span>
+                              </div>
+                              <div class="wx-contact-sub">${g.members.length} members · ${g.messages.length} msgs</div>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")
+              }
+            </div>`
+      }
+    </div>
+  `;
+
+  return `
+    <div class="wx-contacts-toolbar">
+      <button id="smart-switch-btn" class="wx-tool-chip" title="Switch to ${escapeHtml(provider.shortName)} account with most quota" type="button">${ICON_BOLT}<span>Smart Switch</span></button>
+      <button id="sort-quota-btn" class="wx-tool-chip" title="Sort ${escapeHtml(provider.shortName)} by remaining quota" type="button">${ICON_SORT}<span>Sort Quota</span></button>
+      <button id="sync-all-btn" class="wx-tool-chip" title="Refresh all quotas" type="button">${ICON_REFRESH}<span>Refresh</span></button>
+    </div>
+    <div class="wx-contacts-scroll-body">
+      ${sectionsHtml}
+      ${extSectionHtml}
+      ${groupsSectionHtml}
+    </div>
+  `;
+}
+
+function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
+  const pools = state.proxyPools ?? [];
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? pools.filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          p.proxies.some((x) => x.toLowerCase().includes(q)) ||
+          (p.timezone ?? "").toLowerCase().includes(q)
+      )
+    : pools;
+  const boundCountByPool = new Map<string, AccountRecord[]>();
+  for (const acc of state.accounts) {
+    if (acc.proxyPoolId) {
+      const arr = boundCountByPool.get(acc.proxyPoolId) ?? [];
+      arr.push(acc);
+      boundCountByPool.set(acc.proxyPoolId, arr);
+    }
+  }
+  const directCustomProxies = state.accounts.filter(
+    (a) =>
+      !a.proxyPoolId &&
+      a.proxyUrl &&
+      (!q ||
+        a.alias.toLowerCase().includes(q) ||
+        a.proxyUrl.toLowerCase().includes(q))
+  );
+
+  return `
+    <div class="wx-pools-col">
+      <div class="wx-pools-head-card">
+        <div>
+          <div class="wx-pools-title">Global Proxy Pools</div>
+          <div class="wx-pools-sub">${pools.length} pool(s) · Auto health check & isolated routing</div>
+        </div>
+        <button id="proxy-pool-btn" class="wx-pill-btn primary" type="button">Manage Pools</button>
+      </div>
+      ${
+        filtered.length === 0
+          ? `<div class="wx-empty-col">
+               <div class="wx-empty-text">${q ? "No matching proxy pools" : "No proxy pools yet"}</div>
+               <button class="wx-pill-btn primary" data-desktop-quick-action="proxy-pool" type="button">+ New Pool</button>
+             </div>`
+          : `<div class="wx-pool-list">
+              ${filtered
+                .map((pool) => {
+                  const bound = boundCountByPool.get(pool.id) ?? [];
+                  return `
+                    <div class="wx-pool-card" data-desktop-quick-action="proxy-pool">
+                      <div class="wx-pool-card-top">
+                        <span class="wx-pool-name">${escapeHtml(pool.name)}</span>
+                        <span class="wx-brand-tag">${pool.proxies.length} nodes</span>
+                      </div>
+                      <div class="wx-pool-meta">
+                        <span>Timezone: ${escapeHtml(pool.timezone || "System")}</span>
+                        <span>${bound.length} bound</span>
+                      </div>
+                      ${
+                        bound.length > 0
+                          ? `<div class="wx-pool-accounts">${bound
+                              .slice(0, 4)
+                              .map((a) => `<span class="wx-pool-acc-chip">${escapeHtml(a.alias)}</span>`)
+                              .join("")}${bound.length > 4 ? `<span class="wx-pool-acc-chip">+${bound.length - 4}</span>` : ""}</div>`
+                          : ""
+                      }
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>`
+      }
+      ${
+        directCustomProxies.length > 0
+          ? `<div class="wx-pool-standalone">
+               <div class="wx-group-title">Custom Proxy Accounts (${directCustomProxies.length})</div>
+               ${directCustomProxies
+                 .map(
+                   (a) => `
+                 <div class="wx-contact-row" data-provider-id="${escapeHtml(a.providerId)}" data-switch-uuid="${escapeHtml(a.uuid)}">
+                   <div class="wx-contact-avatar"><span>${escapeHtml(computeAvatarText(a))}</span></div>
+                   <div class="wx-contact-meta">
+                     <div class="wx-contact-name">${escapeHtml(a.alias)}</div>
+                     <div class="wx-contact-sub">${escapeHtml(a.proxyUrl || "")}</div>
+                   </div>
+                 </div>
+               `
+                 )
+                 .join("")}
+             </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInfo): string {
+  let bodyHtml = "";
+  if (desktopTab === "chats") {
+    bodyHtml = renderDesktopChatsTab(state, desktopSearchQuery);
+  } else if (desktopTab === "contacts") {
+    bodyHtml = renderDesktopContactsTab(state, provider, desktopSearchQuery);
+  } else {
+    bodyHtml = renderDesktopPoolsTab(state, desktopSearchQuery);
+  }
+  const placeholder =
+    desktopTab === "chats"
+      ? "Search chats, AI, or groups..."
+      : desktopTab === "contacts"
+        ? "Search providers, accounts, proxies..."
+        : "Search proxy pools or nodes...";
+
+  return `
+    <section class="middle-column wx-middle-col">
+      <div class="wx-search-bar" data-wx-drag="1">
+        <div class="wx-search-box">
+          <span class="wx-search-icon">${ICON_SEARCH}</span>
+          <input id="desktop-search-input" class="wx-search-input" type="text" placeholder="${placeholder}" value="${escapeHtml(desktopSearchQuery)}" autocomplete="off" />
+          ${desktopSearchQuery ? `<button id="desktop-search-clear" class="wx-search-clear" title="Clear search" type="button">×</button>` : ""}
+        </div>
+        <button id="desktop-quick-plus-btn" class="wx-plus-btn ${desktopQuickMenuOpen ? "active" : ""}" title="Quick add / manage" type="button">${ICON_PLUS}</button>
+      </div>
+      ${renderDesktopQuickMenu(state)}
+      ${renderConflictsHtml(state)}
+      <div class="wx-list-scroll account-list">
+        ${bodyHtml}
+      </div>
+      <div id="wx-list-resizer" class="wx-col-resizer wx-list-resizer" title="Drag to resize list (double-click to reset)"></div>
+    </section>
+  `;
+}
+
+function renderDesktopDetailDrawer(
+  state: ManagerSnapshot,
+  _provider: ProviderInfo,
+  isGroupsView: boolean
+): string {
+  const closeHeader = `
+    <div class="wx-drawer-header">
+      <span>Details</span>
+      <button id="desktop-drawer-close-btn" class="wx-drawer-close" title="Close details" type="button">×</button>
+    </div>
+  `;
+
+  if (isGroupsView) {
+    const group =
+      state.groupChats.find((g) => g.id === state.activeGroupId) ??
+      state.groupChats[0] ??
+      null;
+    if (!group) return "";
+    const modeLabel =
+      group.workflowMode === "review"
+        ? "Sequential Review"
+        : group.workflowMode === "a2a_relay"
+          ? "A2A Relay"
+          : "Parallel";
+    return `
+      <aside class="wx-detail-drawer">
+        ${closeHeader}
+        <div class="wx-drawer-body">
+          <div class="wx-drawer-card">
+            <div class="wx-drawer-title-row">
+              <span class="wx-drawer-name">${escapeHtml(group.name)}</span>
+              <span class="wx-brand-tag group">${escapeHtml(modeLabel)}</span>
+            </div>
+            <div class="wx-drawer-kv"><span>Members</span><strong>${group.members.length}</strong></div>
+            <div class="wx-drawer-kv"><span>Messages</span><strong>${group.messages.length}</strong></div>
+            <div class="wx-drawer-kv"><span>Shared Skills</span><strong>${group.sharedSkills.filter((s) => s.enabled).length} active</strong></div>
+          </div>
+          <div class="wx-drawer-section-title">Members (${group.members.length})</div>
+          <div class="wx-drawer-member-grid">
+            ${group.members
+              .map((m) => {
+                const meta = resolveMemberMeta(state, m);
+                const role = group.memberRoles.find(
+                  (r) => sameAccountKey(r.member, m)
+                )?.role;
+                const memberAttr = isExternalProviderId(m.providerId)
+                  ? `data-desktop-ext-id="${escapeHtml(m.uuid)}"`
+                  : `data-provider-id="${escapeHtml(m.providerId)}" data-switch-uuid="${escapeHtml(m.uuid)}"`;
+                const ch = Array.from((meta.alias || "A").trim())[0] || "A";
+                const accRec = !isExternalProviderId(m.providerId) ? findAccountRecord(state, m) : undefined;
+                const mPresence = accRec ? resolveAccountPresence(state, accRec) : null;
+                return `
+                  <button class="wx-drawer-grid-item" ${memberAttr} title="${escapeHtml(`${meta.alias} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
+                    <span class="wx-drawer-grid-avatar">
+                      ${accRec?.avatarUrl ? `<img src="${escapeHtml(accRec.avatarUrl)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`}
+                      ${mPresence ? renderPresencePip(mPresence) : ""}
+                    </span>
+                    <span class="wx-drawer-grid-name">${escapeHtml(meta.alias)}</span>
+                  </button>
+                `;
+              })
+              .join("")}
+            <button id="drawer-group-edit-add-btn" class="wx-drawer-grid-item add" title="Add / edit members" type="button">
+              <span class="wx-drawer-grid-avatar add">${ICON_PLUS}</span>
+              <span class="wx-drawer-grid-name">Edit</span>
+            </button>
+          </div>
+          ${
+            group.sharedContext.trim()
+              ? `<div class="wx-drawer-section-title">Shared Context</div>
+                 <div class="wx-drawer-context-box">${escapeHtml(group.sharedContext.trim())}</div>`
+              : ""
+          }
+          <div class="wx-drawer-section-title">Group Actions</div>
+          <div class="wx-drawer-actions">
+            <button id="drawer-group-edit-btn" class="wx-drawer-btn" type="button">Edit Name & Members</button>
+            <button id="drawer-group-knowledge-btn" class="wx-drawer-btn" type="button">Context & Skills</button>
+            <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(`group:${group.id}`)}" type="button">${desktopPinnedIds.has(`group:${group.id}`) ? "Unpin Group" : "Pin Group"}</button>
+            <button id="drawer-group-export-btn" class="wx-drawer-btn" type="button" ${group.messages.length === 0 ? "disabled" : ""}>Export Chat (MD)</button>
+            <button id="drawer-group-clear-btn" class="wx-drawer-btn" type="button" ${group.messages.length === 0 ? "disabled" : ""}>Clear Group Chat</button>
+            <button id="drawer-group-delete-btn" class="wx-drawer-btn danger" type="button">Delete Group</button>
+          </div>
+        </div>
+      </aside>
+    `;
+  }
+
+  if (!state.activeAccount) return "";
+  if (isExternalProviderId(state.activeAccount.providerId)) {
+    const ext = findExternalAgent(state, state.activeAccount);
+    if (!ext) return "";
+    const pinId = `ext:${ext.id}`;
+    return `
+      <aside class="wx-detail-drawer">
+        ${closeHeader}
+        <div class="wx-drawer-body">
+          <div class="wx-drawer-card">
+            <div class="wx-drawer-title-row">
+              <span class="wx-drawer-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "OpenAI API" : "Local CLI"}</span>
+            </div>
+            ${
+              ext.kind === "openai_api"
+                ? `<div class="wx-drawer-kv"><span>Model</span><strong>${escapeHtml(ext.model || "-")}</strong></div>
+                   <div class="wx-drawer-kv"><span>Base URL</span><strong>${escapeHtml(ext.baseUrl || "-")}</strong></div>`
+                : `<div class="wx-drawer-kv"><span>Command</span><strong>${escapeHtml(ext.command)}</strong></div>
+                   <div class="wx-drawer-kv"><span>Workdir</span><strong>${escapeHtml(ext.workdir || "Default")}</strong></div>`
+            }
+          </div>
+          <div class="wx-drawer-section-title">Agent Actions</div>
+          <div class="wx-drawer-actions">
+            <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? "Unpin" : "Pin Chat"}</button>
+            <button id="drawer-ext-edit-btn" class="wx-drawer-btn" type="button">Edit Config</button>
+            <button class="wx-drawer-btn" data-desktop-quick-action="external" type="button">Manage All API / CLI</button>
+          </div>
+        </div>
+      </aside>
+    `;
+  }
+
+  const acc = findAccountRecord(state, state.activeAccount);
+  if (!acc) return "";
+  const prov = state.providers.find((p) => p.id === acc.providerId);
+  const quotaState = resolveQuotaState(acc);
+  const cookieExp = formatCookieExpiry(acc);
+  const poolName = (state.proxyPools ?? []).find((pl) => pl.id === acc.proxyPoolId)?.name;
+  const pinId = `acc:${acc.providerId}:${acc.uuid}`;
+  const lightweight = usesNativeDirectStage(acc);
+  const presence = resolveAccountPresence(state, acc);
+  const canToggleLightweight =
+    (acc.providerId === "hark" || acc.providerId === "muse") &&
+    (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
+
+  return `
+    <aside class="wx-detail-drawer">
+      ${closeHeader}
+      <div class="wx-drawer-body">
+        <div class="wx-drawer-card">
+          <div class="wx-drawer-title-row">
+            <span class="wx-drawer-name">${escapeHtml(acc.alias)}</span>
+            <span class="wx-brand-tag">${escapeHtml(prov?.shortName ?? acc.providerId)}</span>
+          </div>
+          <div class="wx-drawer-kv"><span>Mode</span><strong>${acc.providerId === "cue" || acc.providerId === "xiaodou" ? "⚡ Native Protocol" : lightweight ? "⚡ Lightweight Protocol" : "Isolated WebView"}</strong></div>
+          <div class="wx-drawer-kv"><span>Status</span><strong class="${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}">${escapeHtml(presence.label)}${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}</strong></div>
+          ${cookieExp ? `<div class="wx-drawer-kv"><span>Cookie</span><strong class="${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "text-warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">${escapeHtml(cookieExp.shortText)}</strong></div>` : ""}
+        </div>
+
+        ${
+          acc.quotaDetail
+            ? `<div class="wx-drawer-section-title">Quota & Plan</div>
+               <div class="wx-drawer-card">${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}</div>`
+            : acc.quotaText
+              ? `<div class="wx-drawer-section-title">Available Quota</div>
+                 <div class="wx-drawer-card"><div class="wx-drawer-kv"><span>Status</span><strong>${escapeHtml(acc.quotaText)}</strong></div></div>`
+              : ""
+        }
+
+        <div class="wx-drawer-section-title">Network & Isolation</div>
+        <div class="wx-drawer-card">
+          <div class="wx-drawer-kv"><span>Proxy</span><strong>${escapeHtml(poolName ? `Pool · ${poolName}` : acc.proxyUrl || "Direct")}</strong></div>
+          <div class="wx-drawer-kv"><span>Timezone</span><strong>${escapeHtml(acc.timezone || "System")}</strong></div>
+        </div>
+
+        <div class="wx-drawer-section-title">Quick Actions</div>
+        <div class="wx-drawer-actions">
+          <button class="wx-drawer-btn" data-desktop-pin-id="${escapeHtml(pinId)}" type="button">${desktopPinnedIds.has(pinId) ? "Unpin Account" : "Pin Account"}</button>
+          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-rename-uuid="${escapeHtml(acc.uuid)}" type="button">Edit Alias / Proxy / Cookies</button>
+          ${
+            canToggleLightweight
+              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(acc.uuid)}" data-lightweight-enabled="${lightweight ? "1" : "0"}" type="button">${lightweight ? "Switch to WebView" : "Switch to Lightweight Chat"}</button>`
+              : ""
+          }
+          ${
+            acc.providerId !== "cue" &&
+            (supportsAccountProxy(state.platform) || isMobilePlatform(state.platform))
+              ? `<button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-copy-cookie-uuid="${escapeHtml(acc.uuid)}" type="button">Copy Cookies</button>`
+              : ""
+          }
+          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" type="button">Refresh Account Page</button>
+          <button class="wx-drawer-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">Clear Cache & Re-login</button>
+          ${
+            acc.providerId === "cue"
+              ? `<button id="cue-browser-login-btn" class="wx-drawer-btn" type="button" ${cueStageBusy ? "disabled" : ""}>Re-authorize</button>
+                 <button id="cue-toggle-paste-btn" class="wx-drawer-btn" type="button">Paste Token / Cookies</button>
+                 <button id="cue-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>Sign Out</button>`
+              : ""
+          }
+          ${
+            acc.providerId === "xiaodou"
+              ? `<button id="xiaodou-logout-btn" class="wx-drawer-btn danger" type="button" ${cueStageBusy ? "disabled" : ""}>Sign Out</button>`
+              : ""
+          }
+          <button class="wx-drawer-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">Remove Account</button>
+        </div>
+      </div>
+    </aside>
+  `;
+}
+
+function renderWindowsCaptionControls(platform: ManagerSnapshot["platform"]): string {
+  if (platform !== "windows") return "";
+  return `
+    <div class="wx-win-controls">
+      <button id="win-minimize-btn" class="wx-win-btn" title="Minimize" aria-label="Minimize" type="button">${ICON_WIN_MIN}</button>
+      <button id="win-maximize-btn" class="wx-win-btn" title="Maximize / Restore" aria-label="Maximize" type="button">${ICON_WIN_MAX}</button>
+      <button id="win-close-btn" class="wx-win-btn close" title="Close" aria-label="Close" type="button">${ICON_WIN_CLOSE}</button>
+    </div>
+  `;
+}
+
+function renderDesktopStageArea(
+  state: ManagerSnapshot,
+  provider: ProviderInfo,
+  isGroupsView: boolean
+): string {
+  const drawerOpen = canShowDesktopDrawer();
+  const activeAcc = !isGroupsView ? findAccountRecord(state, state.activeAccount) : undefined;
+  const activeExt = !isGroupsView ? findExternalAgent(state, state.activeAccount) : undefined;
+  const activeGroup = isGroupsView
+    ? (state.groupChats.find((g) => g.id === state.activeGroupId) ?? state.groupChats[0])
+    : undefined;
+  const isWebViewStage =
+    !isGroupsView &&
+    Boolean(activeAcc) &&
+    !usesNativeDirectStage(activeAcc) &&
+    !effectiveSwitchingKey(state) &&
+    state.conflicts.length === 0;
+  const winControls = renderWindowsCaptionControls(state.platform);
+
+  if (isWebViewStage && activeAcc) {
+    const prov = state.providers.find((p) => p.id === activeAcc.providerId) ?? provider;
+    const quotaState = resolveQuotaState(activeAcc);
+    const presence = resolveAccountPresence(state, activeAcc);
+    const poolName = (state.proxyPools ?? []).find((pl) => pl.id === activeAcc.proxyPoolId)?.name;
+    const routeLabel = poolName ? `Pool: ${poolName}` : activeAcc.proxyUrl ? "Proxy" : "";
+    const supportsLightweight =
+      (activeAcc.providerId === "hark" || activeAcc.providerId === "muse") &&
+      (activeAcc.authState === "authenticated" || Boolean(activeAcc.lightweightChat));
+    const modeHtml = supportsLightweight
+      ? `
+        <div class="wx-mode-seg" role="group" aria-label="Chat mode">
+          <button class="wx-mode-opt" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-toggle-lightweight-uuid="${escapeHtml(activeAcc.uuid)}" data-lightweight-enabled="0" title="Switch to lightweight protocol chat" type="button">⚡ Proto</button>
+          <span class="wx-mode-opt active">Web</span>
+        </div>
+      `
+      : `<span class="wx-stage-mode-pill webview">WebView</span>`;
+    return `
+      <main class="wx-stage wx-stage-webview">
+        <header class="wx-stage-header" data-wx-drag="1">
+          <div class="wx-stage-title-wrap" data-wx-drag="1">
+            ${renderDesktopPaneToggleGroup()}
+            <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
+            <span class="wx-stage-title">${escapeHtml(activeAcc.alias)}</span>
+            <span class="wx-brand-tag">${escapeHtml(prov.shortName)}</span>
+            ${modeHtml}
+            ${
+              presence.state === "limited"
+                ? `<button class="wx-limit-switch-btn" data-smart-switch-provider="${escapeHtml(activeAcc.providerId)}" type="button" title="Quota limited; click to switch to an available account">Limited${presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : ""} · Switch</button>`
+                : activeAcc.quotaText
+                  ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(activeAcc.quotaText)}</span>`
+                  : ""
+            }
+            ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
+          </div>
+          <div class="wx-stage-actions">
+            <button class="wx-hdr-btn icon-only" data-provider-id="${escapeHtml(activeAcc.providerId)}" data-reload-uuid="${escapeHtml(activeAcc.uuid)}" type="button" title="Refresh page">${ICON_REFRESH}</button>
+            <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? "Collapse details" : "Expand details"}">${ICON_MORE_DOTS}</button>
+            ${winControls}
+          </div>
+        </header>
+        <div class="wx-stage-split">
+          <div class="wx-webview-mount-hole"></div>
+          ${drawerOpen ? renderDesktopDetailDrawer(state, provider, false) : ""}
+        </div>
+      </main>
+    `;
+  }
+
+  const hasTarget = isGroupsView ? Boolean(activeGroup) : Boolean(activeAcc || activeExt);
+  const stageBodyHtml = isGroupsView ? renderGroupRightStage(state) : renderRightStage(state, provider);
+  const hasTopHeader =
+    stageBodyHtml.includes("wx-direct-header") || stageBodyHtml.includes("wx-group-header");
+  return `
+    <main class="wx-stage">
+      <div class="wx-stage-split">
+        <div class="wx-stage-primary">
+          ${hasTopHeader ? "" : `<div class="wx-pane-toggle-floating">${renderDesktopPaneToggleGroup()}</div>`}
+          ${stageBodyHtml}
+          ${winControls}
+          ${
+            hasTarget && state.conflicts.length === 0
+              ? `<button id="desktop-drawer-toggle-btn" class="wx-drawer-corner-btn ${drawerOpen ? "active" : ""}" type="button" title="${drawerOpen ? "Collapse details" : "Expand details"}">${ICON_MORE_DOTS}</button>`
+              : ""
+          }
+        </div>
+        ${drawerOpen && hasTarget && state.conflicts.length === 0 ? renderDesktopDetailDrawer(state, provider, isGroupsView) : ""}
+      </div>
+    </main>
+  `;
+}
 
 function isSameKey(a: AccountKey | null, b: AccountRecord): boolean {
   return Boolean(a && a.providerId === b.providerId && a.uuid === b.uuid);
@@ -1146,6 +2685,10 @@ function saveScrollPosition(): void {
   if (mobileScrollEl) {
     scrollOffsets[`mobile:${mobileTab}`] = mobileScrollEl.scrollTop;
   }
+  const desktopScrollEl = document.querySelector<HTMLElement>(".wx-list-scroll");
+  if (desktopScrollEl) {
+    scrollOffsets[`desktop:${desktopTab}`] = desktopScrollEl.scrollTop;
+  }
   saveChatMessageScrollPositions();
   const modalOverlayEl = document.querySelector<HTMLElement>(".inline-modal");
   if (modalOverlayEl) {
@@ -1173,6 +2716,10 @@ function restoreScrollPosition(): void {
   const mobileScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
   if (mobileScrollEl) {
     mobileScrollEl.scrollTop = scrollOffsets[`mobile:${mobileTab}`] ?? 0;
+  }
+  const desktopScrollEl = document.querySelector<HTMLElement>(".wx-list-scroll");
+  if (desktopScrollEl) {
+    desktopScrollEl.scrollTop = scrollOffsets[`desktop:${desktopTab}`] ?? 0;
   }
   restoreChatMessageScrollPositions();
   if (modal.kind !== "none") {
@@ -1507,6 +3054,7 @@ function renderUpdateModal(): string {
         ${bodyHtml}
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>Close</button>
+          <button id="update-community-btn" class="btn" type="button">Community</button>
           ${pageBtn}
           ${primaryBtn}
         </div>
@@ -1516,7 +3064,12 @@ function renderUpdateModal(): string {
 }
 
 function supportsAccountProxy(platform: ManagerSnapshot["platform"]): boolean {
-  return platform === "macos" || platform === "windows" || platform === "ios";
+  return (
+    platform === "macos" ||
+    platform === "windows" ||
+    platform === "ios" ||
+    platform === "android"
+  );
 }
 
 function formatGroupPickerHint(
@@ -1539,6 +3092,35 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "none") return "";
   if (modal.kind === "update") {
     return renderUpdateModal();
+  }
+  if (modal.kind === "community") {
+    const info = modal.data;
+    const qrSrc = info?.qrDataUrl || "/community-qr.jpg";
+    const groupNumber = info?.wechatId || "1134249277";
+    const qrBody = modal.loading
+      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>Loading community QR code…</span></div>`
+      : `<div class="community-qr-frame"><img src="${escapeHtml(qrSrc)}" alt="Community QR code" class="community-qr-img" /></div>`;
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card community-modal-card">
+          <div class="modal-title">${escapeHtml(info?.title || "Join Multi-Agent Account Manager Community")}</div>
+          <div class="modal-desc">${escapeHtml(info?.subtitle || "Feedback · Feature Requests · Multi-Account Tips")}</div>
+          <div class="community-qr-stage">${qrBody}</div>
+          <div class="community-tip-box">${escapeHtml(info?.groupTip || "Scan with QQ or search group ID 1134249277 to join.")}</div>
+          <div class="community-wechat-row">
+            <span>QQ Group: <code>${escapeHtml(groupNumber)}</code></span>
+            <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">Copy ID</button>
+          </div>
+          ${info?.updatedAt ? `<div class="modal-hint">Updated: ${escapeHtml(info.updatedAt)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">Close</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">GitHub Discussions</button>
+            <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? "Refreshing..." : "Refresh QR"}</button>
+          </div>
+        </div>
+      </div>
+    `;
   }
   if (modal.kind === "sync") {
     const busyAny = Boolean(
@@ -1580,7 +3162,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   .map((acc) => {
                     const key = `${acc.providerId}:${acc.uuid}`;
                     const checked = selectedKeySet.has(key.toLowerCase());
-                    const providerLabel = acc.providerId === "muse" ? "Muse" : acc.providerId === "hark" ? "Hark" : acc.providerId === "cue" ? "Cue" : acc.providerId;
+                    const providerLabel = acc.providerId === "muse" ? "Muse" : acc.providerId === "hark" ? "Hark" : acc.providerId === "cue" ? "Cue" : acc.providerId === "xiaodou" ? "Xiaodou" : acc.providerId;
                     const authLabel = acc.authState === "authenticated" ? "Signed in" : "Signed out";
                     return `
                       <label class="sync-account-pick-item">
@@ -1796,7 +3378,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-hint">When enabled, accounts sharing a proxy (or system network) keep only the active view alive; disabling keeps all background views warm.</div>
           ` : ""}
           <label class="setting-row">
-            <span class="setting-label">Enable protocol direct acceleration (Hark / Muse / Cue, auto-fallback to WebView)</span>
+            <span class="setting-label">Enable protocol direct acceleration (Hark / Muse / Cue / Xiaodou, auto-fallback to WebView)</span>
             <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
           </label>
           ${!isMobile ? `
@@ -1867,8 +3449,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const saving = Boolean(modal.saving);
     const proxyTesting = Boolean(modal.proxyTesting);
     const supportsProxy = supportsAccountProxy(platform);
+    const targetProviderId = modal.kind === "add" ? modal.providerId : null;
+    const targetProvider = targetProviderId
+      ? (state.providers.find((p) => p.id === targetProviderId) ?? provider)
+      : provider;
     const title = creating
-      ? `Add ${escapeHtml(provider.shortName)} Account`
+      ? `Add ${escapeHtml(targetProvider.shortName)} Account`
       : "Account Settings";
     const aliasPlaceholder = creating
       ? "Alias (blank = auto-detect email)"
@@ -2665,17 +4251,6 @@ function renderAccountRowHtml(
   `;
 }
 
-function renderNoticeBarHtml(state: ManagerSnapshot): string {
-  return state.notice
-    ? `
-      <div class="notice-bar">
-        <span>${escapeHtml(state.notice)}</span>
-        <button id="dismiss-notice-btn" class="notice-close" type="button" title="Dismiss">✕</button>
-      </div>
-    `
-    : "";
-}
-
 function renderConflictsHtml(state: ManagerSnapshot): string {
   return state.conflicts
     .map(
@@ -2716,18 +4291,33 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
 }
 
 function renderMobileMessagesTab(state: ManagerSnapshot): string {
-  const noticeHtml = renderNoticeBarHtml(state);
   const conflictsHtml = renderConflictsHtml(state);
+  const q = mobileMessagesQuery.trim().toLowerCase();
+  const providerMap = new Map(state.providers.map((p) => [p.id, p]));
+  const directChatMap = new Map(
+    (state.cueDirectChats ?? []).map((c) => [`${c.providerId ?? "cue"}:${c.accountUuid}`, c])
+  );
 
   type ImEntry = {
     sortMs: number;
-    hasHistory: boolean;
+    rank: number;
     html: string;
   };
   const entries: ImEntry[] = [];
 
   for (const g of state.groupChats) {
-    const active = state.activeGroupId === g.id;
+    const memberNames = g.members
+      .map((m) => resolveMemberMeta(state, m).alias)
+      .filter(Boolean)
+      .join(" ");
+    if (
+      q &&
+      !g.name.toLowerCase().includes(q) &&
+      !memberNames.toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    const active = state.activeGroupId === g.id && viewMode === "groups";
     const hasNeedsAuth = groupHasNeedsAuth(g);
     const isStreaming = g.messages.some(
       (m) => m.status === "queued" || m.status === "sending" || m.status === "streaming"
@@ -2743,98 +4333,156 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             ? `${lastSenderName}: Queued…`
             : lastMsg.content
               ? `${lastSenderName}: ${lastMsg.content}`
-              : `${lastSenderName} is replying…`
+              : lastMsg.media && lastMsg.media.length > 0
+                ? `${lastSenderName}: [Attachment ${lastMsg.media.length}]`
+                : `${lastSenderName} is replying…`
       : `${g.members.length} members · Tap to start`;
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
-    const avatarStack = g.members
-      .slice(0, 3)
-      .map((m) => {
-        const meta = resolveMemberMeta(state, m);
-        return renderMemberAvatarNode(
-          state,
-          meta.acc,
-          meta.alias || "Member",
-          "group-mini-avatar",
-          meta.ext?.kind
-        );
-      })
-      .join("");
 
     entries.push({
-      sortMs: lastMsg?.createdAtMs ?? 0,
-      hasHistory: Boolean(lastMsg),
+      sortMs: lastMsg?.createdAtMs ?? g.createdAtMs,
+      rank: lastMsg ? 0 : 1,
       html: `
-        <div class="im-chat-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
-          <div class="group-avatar-stack">
-            ${avatarStack || `<div class="avatar custom group-mini-avatar">G</div>`}
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+          <div class="wx-chat-avatar wx-group-avatar-wrap">
+            ${renderGroupAvatarGrid(state, g)}
+            ${hasNeedsAuth ? `<span class="wx-presence-dot offline" title="Some members need re-auth">!</span>` : ""}
           </div>
-          <div class="im-chat-main">
-            <div class="im-chat-top">
-              <span class="im-chat-name">${escapeHtml(g.name)}</span>
-              <span class="group-count-pill">Group · ${g.members.length}</span>
-              ${hasNeedsAuth ? `<span class="quota-warning-badge low">Auth</span>` : isStreaming ? `<span class="loading-status-badge">Replying</span>` : ""}
-              ${timeText ? `<span class="im-chat-time">${timeText}</span>` : ""}
+          <div class="wx-chat-body">
+            <div class="wx-chat-top">
+              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-brand-tag group">Group(${g.members.length})</span>
+              ${isStreaming ? `<span class="loading-status-badge">Replying</span>` : ""}
+              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
-            <div class="im-chat-preview">${escapeHtml(preview)}</div>
+            <div class="wx-chat-sub">
+              <span class="wx-chat-preview ${hasNeedsAuth ? "warn" : ""}">${escapeHtml(preview)}</span>
+            </div>
           </div>
         </div>
       `,
     });
   }
 
-  for (const chat of state.cueDirectChats ?? []) {
-    const pid = (chat.providerId ?? "cue") as ProviderId;
-    const lastMsg = chat.messages[chat.messages.length - 1];
-    if (!lastMsg) continue;
-    const preview =
-      lastMsg.role === "user"
-        ? `Me: ${lastMsg.content}`
-        : lastMsg.content.trim() || (lastMsg.status === "error" ? `[Failed] ${lastMsg.error ?? "Send failed"}` : "Replying…");
-    const timeText = formatShortTime(lastMsg.createdAtMs);
-
-    if (pid === "api" || pid === "cli") {
-      const ext = (state.externalAgents ?? []).find((e) => e.id === chat.accountUuid);
-      if (!ext) continue;
-      entries.push({
-        sortMs: lastMsg.createdAtMs,
-        hasHistory: true,
-        html: `
-          <div class="im-chat-row" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
-            <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind)}</div>
-            <div class="im-chat-main">
-              <div class="im-chat-top">
-                <span class="im-chat-name">${escapeHtml(ext.name)}</span>
-                <span class="group-count-pill">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
-                <span class="im-chat-time">${timeText}</span>
-              </div>
-              <div class="im-chat-preview">${escapeHtml(preview)}</div>
-            </div>
-          </div>
-        `,
-      });
+  for (const acc of state.accounts) {
+    const prov = providerMap.get(acc.providerId);
+    if (!prov || !prov.enabled) continue;
+    if (
+      q &&
+      !acc.alias.toLowerCase().includes(q) &&
+      !prov.name.toLowerCase().includes(q) &&
+      !prov.shortName.toLowerCase().includes(q) &&
+      !(acc.quotaText ?? "").toLowerCase().includes(q)
+    ) {
       continue;
     }
+    const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
+    const lastMsg = directChat?.messages[directChat.messages.length - 1];
+    const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
+    const switching = isSameKey(effectiveSwitchingKey(state), acc);
+    const lightweight = usesNativeDirectStage(acc);
+    const presence = resolveAccountPresence(state, acc);
+    const quotaState = resolveQuotaState(acc);
+    const pageError = findAccountPageError(state, acc);
+    const isAlertSub = presence.state === "offline" || presence.state === "limited";
 
-    const acc = state.accounts.find((a) => a.providerId === pid && a.uuid === chat.accountUuid);
-    if (!acc) continue;
-    const pInfo = state.providers.find((p) => p.id === acc.providerId);
-    const avatarNode = acc.avatarUrl
-      ? `<div class="avatar has-photo"><img src="${escapeHtml(acc.avatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`
-      : `<div class="avatar ${acc.autoAlias ? "pending-identity" : acc.providerId}">${escapeHtml(computeAvatarText(acc))}</div>`;
+    let preview = lightweight ? "⚡ Lightweight chat" : "Isolated web session";
+    if (presence.state === "offline") {
+      preview = pageError || "Session expired; sign in again";
+    } else if (presence.state === "limited") {
+      preview = `Limited${presence.resetText ? ` · ${presence.resetText}` : ""}`;
+    } else if (lastMsg) {
+      preview =
+        lastMsg.role === "user"
+          ? `Me: ${lastMsg.content}`
+          : lastMsg.content.trim() ||
+            (lastMsg.media && lastMsg.media.length > 0
+              ? `[Attachment ${lastMsg.media.length}]`
+              : lastMsg.status === "error"
+                ? `[Failed] ${lastMsg.error ?? "Send failed"}`
+                : "Replying…");
+    } else if (acc.quotaText) {
+      preview = acc.quotaText;
+    }
+
+    const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
+    const pct =
+      presence.state === "limited"
+        ? 100
+        : typeof acc.quotaPercent === "number"
+          ? Math.max(0, Math.min(100, acc.quotaPercent))
+          : null;
+    const quotaClass = presence.state === "limited" ? "limited" : quotaState.status;
 
     entries.push({
-      sortMs: lastMsg.createdAtMs,
-      hasHistory: true,
+      sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
+      rank: lastMsg ? 0 : 2,
       html: `
-        <div class="im-chat-row" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
-          <div class="avatar-wrap">${avatarNode}</div>
-          <div class="im-chat-main">
-            <div class="im-chat-top">
-              <span class="im-chat-name">${escapeHtml(acc.alias)}</span>
-              ${pInfo ? `<span class="group-count-pill">${escapeHtml(pInfo.shortName)}</span>` : ""}
-              <span class="im-chat-time">${timeText}</span>
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+          <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
+            ${acc.avatarUrl ? `<img src="${escapeHtml(acc.avatarUrl)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
+            <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
+            ${renderPresencePip(presence)}
+          </div>
+          <div class="wx-chat-body">
+            <div class="wx-chat-top">
+              <span class="wx-chat-name">${escapeHtml(acc.alias)}</span>
+              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(prov.shortName)}${lightweight ? " ⚡Proto" : " · Web"}</span>
+              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
-            <div class="im-chat-preview">${escapeHtml(preview)}</div>
+            <div class="wx-chat-sub">
+              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
+              ${
+                pct !== null
+                  ? `<span class="wx-mini-quota ${quotaClass}" title="${presence.state === "limited" ? "Limit reached" : `${pct}% remaining`}"><i style="width:${pct}%"></i></span>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>
+      `,
+    });
+  }
+
+  for (const ext of state.externalAgents ?? []) {
+    const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+    if (
+      q &&
+      !ext.name.toLowerCase().includes(q) &&
+      !(ext.model ?? "").toLowerCase().includes(q) &&
+      !(ext.command ?? "").toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    const directChat = directChatMap.get(`${pid}:${ext.id}`);
+    const lastMsg = directChat?.messages[directChat.messages.length - 1];
+    const preview = lastMsg
+      ? lastMsg.role === "user"
+        ? `Me: ${lastMsg.content}`
+        : lastMsg.content.trim() ||
+          (lastMsg.status === "error" ? `[Failed] ${lastMsg.error ?? "Send failed"}` : "Replying…")
+      : ext.kind === "openai_api"
+        ? ext.model || ext.baseUrl || "OpenAI API"
+        : `${ext.command} ${ext.args.join(" ")}`.trim() || "Local CLI";
+    const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
+
+    entries.push({
+      sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
+      rank: lastMsg ? 0 : 3,
+      html: `
+        <div class="wx-chat-row wx-mob-chat-row" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+          <div class="wx-chat-avatar wx-ext-avatar">
+            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+          </div>
+          <div class="wx-chat-body">
+            <div class="wx-chat-top">
+              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
+            </div>
+            <div class="wx-chat-sub">
+              <span class="wx-chat-preview">${escapeHtml(preview)}</span>
+            </div>
           </div>
         </div>
       `,
@@ -2842,8 +4490,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   }
 
   entries.sort((a, b) => {
-    if (a.hasHistory !== b.hasHistory) return a.hasHistory ? -1 : 1;
-    return b.sortMs - a.sortMs;
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.rank === 0) return b.sortMs - a.sortMs;
+    return 0;
   });
 
   const bodyHtml =
@@ -2851,32 +4500,35 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       ? `
         <div class="empty-list">
           <div class="empty-icon-circle">${ICON_GROUP}</div>
-          <div>No recent chats</div>
-          <div>Pick an account in Contacts to start a direct chat, or tap + above to create a group chat.</div>
+          <div>${q ? "No matching chats or accounts" : "No chats or accounts yet"}</div>
+          <div>${q ? "Try another keyword" : "Tap + above to add an AI account or start a group chat"}</div>
           <div class="im-empty-actions">
             <button id="mobile-goto-contacts-btn" class="btn" type="button">Go to Contacts</button>
-            <button id="create-group-btn" class="btn primary" type="button">+ New Group Chat</button>
+            <button id="create-group-btn" class="btn primary" type="button">+ New Group</button>
           </div>
         </div>
       `
-      : `<div class="im-chat-list">${entries.map((e) => e.html).join("")}</div>`;
+      : `<div class="im-chat-list wx-mob-chat-list">${entries.map((e) => e.html).join("")}</div>`;
 
   return `
-    <div class="mobile-im-header">
-      <div class="mobile-im-title">Chats</div>
+    <div class="mobile-im-header wx-mob-header">
+      <div class="mobile-im-title">Multi-Agent</div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="Quick menu" aria-label="Quick menu">${ICON_PLUS}</button>
       </div>
       ${renderMobileQuickMenu(state)}
     </div>
-    ${noticeHtml}
+    <div class="mobile-search-bar wx-mob-search-bar">
+      <span class="mobile-search-icon">${ICON_SEARCH}</span>
+      <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="Search chats, accounts, or groups" value="${escapeHtml(mobileMessagesQuery)}" />
+      ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">Clear</button>` : ""}
+    </div>
     ${conflictsHtml}
     <div class="mobile-im-scroll">${bodyHtml}</div>
   `;
 }
 
 function renderMobileContactsTab(state: ManagerSnapshot): string {
-  const noticeHtml = renderNoticeBarHtml(state);
   const conflictsHtml = renderConflictsHtml(state);
   const query = mobileContactQuery.trim().toLowerCase();
   const forceExpand = query.length > 0;
@@ -3050,19 +4702,18 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       `;
 
   return `
-    <div class="mobile-im-header">
+    <div class="mobile-im-header wx-mob-header">
       <div class="mobile-im-title">Contacts</div>
       <div class="mobile-im-header-actions">
         <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="Quick menu" aria-label="Quick menu">${ICON_PLUS}</button>
       </div>
       ${renderMobileQuickMenu(state)}
     </div>
-    <div class="mobile-search-bar">
+    <div class="mobile-search-bar wx-mob-search-bar">
       <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-contact-search" class="mobile-search-input" type="search" placeholder="Search accounts or groups…" value="${escapeHtml(mobileContactQuery)}" />
+      <input id="mobile-contact-search" class="mobile-search-input" type="search" placeholder="Search accounts or groups" value="${escapeHtml(mobileContactQuery)}" />
       ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">Clear</button>` : ""}
     </div>
-    ${noticeHtml}
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
@@ -3076,15 +4727,14 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 
 function renderMobileMeTab(state: ManagerSnapshot): string {
   const hasUpdate = Boolean(updateState.result?.hasUpdate);
-  const supportsPool = state.platform === "ios" || supportsAccountProxy(state.platform);
+  const supportsPool = supportsAccountProxy(state.platform);
   const poolCount = (state.proxyPools ?? []).length;
   const extCount = (state.externalAgents ?? []).length;
 
   return `
-    <div class="mobile-im-header">
+    <div class="mobile-im-header wx-mob-header">
       <div class="mobile-im-title">Me</div>
     </div>
-    ${renderNoticeBarHtml(state)}
     <div class="mobile-im-scroll">
       <div class="me-scroll-content">
         <div class="me-profile-card">
@@ -3165,130 +4815,17 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="community-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_COMMUNITY}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">Community</span>
+              <span class="me-cell-sub">QQ Group 1134249277 · Feedback & Tips</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
         </div>
       </div>
     </div>
-  `;
-}
-
-function renderMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): string {
-  const providerAccounts = state.accounts.filter((a) => a.providerId === provider.id);
-  const isMobile = isMobilePlatform(state.platform);
-  const supportsProxy = supportsAccountProxy(state.platform);
-  const supportsCookieCopy = supportsProxy || isMobile;
-  const canReorder = providerAccounts.length > 1 && state.conflicts.length === 0;
-
-  const noticeHtml = renderNoticeBarHtml(state);
-  const conflictsHtml = renderConflictsHtml(state);
-
-  const hasUpdate = Boolean(updateState.result?.hasUpdate);
-  const mobileSyncBtn = isMobile
-    ? `<button id="sync-btn" class="ghost-icon-btn" type="button" title="Encrypted sync">${ICON_SYNC}</button>`
-    : "";
-  const mobileThemeBtn = isMobile
-    ? `<button id="theme-toggle-btn" class="ghost-icon-btn" type="button" title="Theme: ${themeLabel(themeMode)} (click to switch)">${themeIcon(themeMode)}</button>`
-    : "";
-  const mobileSettingsBtn = isMobile
-    ? `<button id="settings-btn" class="ghost-icon-btn" type="button" title="App settings">${ICON_SETTINGS}</button>`
-    : "";
-  const mobileUpdateBtn = isMobile
-    ? `<button id="check-update-btn" class="ghost-icon-btn update-trigger-btn ${hasUpdate ? "has-update" : ""}" type="button" title="${hasUpdate ? `New version v${escapeHtml(updateState.result!.latestVersion)} available` : "Check for updates"}">${ICON_UPDATE}${hasUpdate ? `<span class="update-dot"></span>` : ""}</button>`
-    : "";
-
-  const poolCount = (state.proxyPools ?? []).length;
-  const headerBtnHtml = provider.enabled
-    ? `
-      ${mobileSyncBtn}
-      ${mobileThemeBtn}
-      ${mobileSettingsBtn}
-      ${mobileUpdateBtn}
-      ${!isMobile ? `<button id="sync-all-btn" class="ghost-icon-btn" type="button" title="Refresh ready account quotas">${ICON_REFRESH}</button>` : ""}
-      <button id="open-site-btn" class="ghost-icon-btn" type="button" title="Open ${escapeHtml(provider.shortName)} website in browser">${ICON_EXTERNAL}</button>
-      <button id="add-account-btn" class="icon-btn primary" type="button">+ Add</button>
-    `
-    : `${mobileSyncBtn}${mobileThemeBtn}${mobileSettingsBtn}${mobileUpdateBtn}<button id="open-site-btn" class="icon-btn primary" type="button">Website ${ICON_EXTERNAL}</button>`;
-
-  const showSmartTools = provider.enabled && providerAccounts.length >= 2 && state.conflicts.length === 0;
-  const showPoolTool = provider.enabled && supportsProxy && state.conflicts.length === 0;
-  const listToolbarHtml =
-    showSmartTools || showPoolTool
-      ? `
-        <div class="list-toolbar">
-          ${
-            showSmartTools
-              ? `
-            <button id="smart-switch-btn" class="toolbar-chip" type="button" title="Switch to account with highest remaining quota">
-              ${ICON_BOLT}<span>Most Quota</span>
-            </button>
-            <button id="sort-quota-btn" class="toolbar-chip" type="button" title="Sort by remaining quota descending">
-              ${ICON_SORT}<span>Sort Quota</span>
-            </button>
-          `
-              : ""
-          }
-          ${
-            showPoolTool
-              ? `<button id="proxy-pool-btn" class="toolbar-chip" type="button" title="Configure router proxy pools for accounts"><span>Proxy Pools${poolCount > 0 ? ` (${poolCount})` : ""}</span></button>`
-              : ""
-          }
-        </div>
-      `
-      : "";
-
-  let listBody = "";
-  if (!provider.enabled) {
-    listBody = `
-      <div class="empty-list">
-        <div class="empty-icon-circle">${renderProviderLogo(provider)}</div>
-        <div><strong>${escapeHtml(provider.name)}</strong> embedded sessions are not enabled yet</div>
-        <div>Pending verification of web login and embedding terms; use the Website button above.</div>
-      </div>
-    `;
-  } else if (providerAccounts.length === 0) {
-    listBody = `
-      <div class="empty-list">
-        <div class="empty-icon-circle">${ICON_USER_PLUS}</div>
-        <div>No ${escapeHtml(provider.shortName)} accounts</div>
-        <div>Click "+ Add" above to create an isolated login profile</div>
-      </div>
-    `;
-  } else {
-    listBody = providerAccounts
-      .map((acc, idx) =>
-        renderAccountRowHtml(
-          state,
-          acc,
-          idx,
-          providerAccounts.length,
-          isMobile,
-          canReorder,
-          supportsProxy,
-          supportsCookieCopy
-        )
-      )
-      .join("");
-  }
-
-  return `
-    <div class="column-header">
-      <div class="provider-title-wrap">
-        <span class="provider-title">${escapeHtml(provider.name)}</span>
-        ${
-          !provider.enabled
-            ? `<span class="status-pill">${escapeHtml(provider.statusText)}</span>`
-            : providerAccounts.length > 0
-              ? `<span class="count-badge">${providerAccounts.length}</span>`
-              : ""
-        }
-      </div>
-      <div class="header-actions">${headerBtnHtml}</div>
-    </div>
-    ${listToolbarHtml}
-    ${noticeHtml}
-    ${conflictsHtml}
-    <div class="account-list">${listBody}</div>
-    ${renderDownloadToast()}
-    ${renderModal(state, provider)}
   `;
 }
 
@@ -3312,7 +4849,9 @@ function renderDownloadToast(): string {
 }
 
 function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
-  if (!acc || acc.authState !== "authenticated") return false;
+  if (!acc) return false;
+  if (acc.providerId === "xiaodou") return true;
+  if (acc.authState !== "authenticated") return false;
   return (
     acc.providerId === "cue" ||
     ((acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat))
@@ -3326,6 +4865,10 @@ type DirectShellConfig = {
   avatarHtml: string;
   badgeHtml: string;
   subHtml: string;
+  presenceDotHtml?: string;
+  modeSegHtml?: string;
+  quotaPillHtml?: string;
+  limitBannerHtml?: string;
   extraHeaderActionsHtml: string;
   drawerHtml?: string;
   emptyTitle: string;
@@ -3611,30 +5154,54 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ? `Message ${cfg.displayName} (drop files/images or paste screenshots, Enter to send, Shift+Enter for newline)`
       : `Message ${cfg.displayName} (drop code/text files, Enter to send, Shift+Enter for newline)`;
 
-  return `
-    <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}">
-      <div class="group-chat-header cue-direct-header">
-        <div class="cue-direct-identity">
-          ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="Back">←</button>` : ""}
-          ${cfg.avatarHtml}
-          <div class="cue-direct-title-col">
-            <div class="cue-direct-title-row">
-              <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
-              ${cfg.badgeHtml}
-            </div>
-            <div class="cue-direct-sub">${cfg.subHtml}</div>
-          </div>
+  const headerHtml =
+    !isMobile && !cfg.isModal
+      ? `
+      <div class="group-chat-header cue-direct-header wx-direct-header" data-wx-drag="1">
+        <div class="cue-direct-identity wx-direct-ident" data-wx-drag="1">
+          ${renderDesktopPaneToggleGroup()}
+          ${cfg.presenceDotHtml ?? ""}
+          <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
+          ${cfg.modeSegHtml ?? cfg.badgeHtml}
+          ${cfg.quotaPillHtml ?? ""}
         </div>
         <div class="group-header-actions cue-direct-actions">
           <button id="direct-search-toggle-btn" class="btn ${directSearchOpen ? "primary" : ""}" type="button" title="Search chat">${ICON_SEARCH}</button>
           <button id="direct-export-md-btn" class="btn" type="button" title="Export as Markdown" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
           <button id="cue-direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>New Chat</button>
           ${cfg.extraHeaderActionsHtml}
-          <button id="cue-goto-group-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Groups</button>
+          ${cfg.logoutBtnHtml ?? ""}
+        </div>
+      </div>
+      ${cfg.limitBannerHtml ?? ""}
+      `
+      : `
+      <div class="group-chat-header cue-direct-header wx-mob-chat-header">
+        <div class="cue-direct-identity wx-mob-direct-ident">
+          ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="Back">←</button>` : ""}
+          ${cfg.presenceDotHtml ?? ""}
+          <div class="cue-direct-title-col">
+            <div class="cue-direct-title-row">
+              <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
+              ${cfg.modeSegHtml ?? cfg.badgeHtml}
+            </div>
+            ${cfg.quotaPillHtml ? `<div class="cue-direct-sub">${cfg.quotaPillHtml}</div>` : cfg.subHtml ? `<div class="cue-direct-sub">${cfg.subHtml}</div>` : ""}
+          </div>
+        </div>
+        <div class="group-header-actions cue-direct-actions wx-mob-hdr-ops">
+          <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only ${directSearchOpen ? "active" : ""}" type="button" title="Search chat">${ICON_SEARCH}</button>
+          <button id="cue-direct-new-topic-btn" class="wx-hdr-btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>New Chat</button>
+          ${cfg.extraHeaderActionsHtml}
           ${cfg.logoutBtnHtml ?? ""}
           ${cfg.isModal && !isMobile ? `<button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="Close">✕</button>` : ""}
         </div>
       </div>
+      ${cfg.limitBannerHtml ?? ""}
+      `;
+
+  return `
+    <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}">
+      ${headerHtml}
       ${
         directSearchOpen
           ? `<div class="chat-search-bar">
@@ -3707,10 +5274,13 @@ function renderNativeDirectStageCard(
   isModal: boolean
 ): string {
   const isCue = acc.providerId === "cue";
+  const isXiaodou = acc.providerId === "xiaodou";
+  const isPureNative = isCue || isXiaodou;
   const supportsNativeSheet =
     state.platform === "macos" ||
     state.platform === "windows" ||
-    state.platform === "ios";
+    state.platform === "ios" ||
+    state.platform === "android";
   const isAuthed = acc.authState === "authenticated";
   const cookieInfo = formatCookieExpiry(acc);
   const boundPool = acc.proxyPoolId
@@ -3724,8 +5294,8 @@ function renderNativeDirectStageCard(
     : `<div class="stage-logo-tile">${renderProviderLogo(provider)}</div>`;
 
   const authBadge = isAuthed
-    ? `<span class="cue-proto-pill ok">${isCue ? "Protocol Connected" : "Lightweight Protocol"}</span>`
-    : `<span class="cue-proto-pill warn">Sign-in Required</span>`;
+    ? `<span class="cue-proto-pill ok">${isPureNative ? "Protocol Connected" : "Lightweight Protocol"}</span>`
+    : `<span class="cue-proto-pill warn">${isXiaodou ? (xiaodouLoginTab === "qr" ? "Scan QR to Sign In" : xiaodouLoginTab === "cookie" ? "Import Cookies" : "Verify Login") : "Sign-in Required"}</span>`;
 
   const pasteSection =
     isCue && (!isAuthed || cueShowTokenPaste)
@@ -3770,17 +5340,48 @@ function renderNativeDirectStageCard(
     ]
       .filter(Boolean)
       .join("");
-    const extraActions = `
-      <button id="cue-refresh-status-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Checking..." : "Refresh"}</button>
+    const isDesktopBar = !isMobilePlatform(state.platform) && !isModal;
+    const desktopDesktopExtraActions = `
+      <button id="cue-refresh-status-btn" class="btn" type="button" title="${cueStageBusy ? "Checking..." : "Refresh quota & status"}" ${cueStageBusy ? "disabled" : ""}>${ICON_REFRESH}</button>
+    `;
+    const extraActions = isDesktopBar
+      ? desktopDesktopExtraActions
+      : `
+      <button id="cue-refresh-status-btn" class="wx-hdr-btn icon-only" type="button" title="${cueStageBusy ? "Checking..." : "Refresh quota & status"}" ${cueStageBusy ? "disabled" : ""}>${ICON_REFRESH}</button>
       ${
         isCue
           ? `
-            <button id="cue-browser-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Re-auth</button>
-            <button id="cue-toggle-paste-btn" class="btn" type="button">Token</button>
+            <button id="cue-browser-login-btn" class="wx-hdr-btn" type="button" ${cueStageBusy ? "disabled" : ""}>Re-auth</button>
+            <button id="cue-toggle-paste-btn" class="wx-hdr-btn" type="button">Token</button>
           `
-          : `<button id="direct-switch-webview-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>WebView</button>`
+          : ""
       }
     `;
+    const presence = resolveAccountPresence(state, acc);
+    const presenceDotHtml = `<span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>`;
+    const modeSegHtml = isPureNative
+      ? `<span class="wx-stage-mode-pill proto" title="${isCue ? "Cue" : "Xiaodou"} Native Protocol">⚡ Native</span>`
+      : `
+        <div class="wx-mode-seg" role="group" aria-label="Chat mode">
+          <span class="wx-mode-opt active">⚡ Proto</span>
+          <button id="direct-switch-webview-btn" class="wx-mode-opt" type="button" title="Switch to isolated WebView" ${cueStageBusy ? "disabled" : ""}>Web</button>
+        </div>
+      `;
+    const quotaPillHtml =
+      presence.state === "limited"
+        ? `<span class="wx-stage-quota-pill critical">Limited${presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : ""}</span>`
+        : cueQuotaLabel
+          ? `<span class="wx-stage-quota-pill ${presence.state === "low" ? "low" : ""}" title="${escapeHtml(cueQuotaTitle)}">${escapeHtml(cueQuotaLabel)}</span>`
+          : "";
+    const limitBannerHtml =
+      presence.state === "limited"
+        ? `
+          <div class="wx-limit-banner">
+            <span>This account quota is depleted${presence.resetText ? ` (${escapeHtml(presence.resetText)})` : ""}. Switch to an account with remaining quota.</span>
+            <button class="wx-limit-switch-btn" data-smart-switch-provider="${escapeHtml(acc.providerId)}" type="button">Smart Switch</button>
+          </div>
+        `
+        : "";
 
     return renderDirectChatShell(state, {
       providerId: acc.providerId,
@@ -3789,19 +5390,113 @@ function renderNativeDirectStageCard(
       avatarHtml: headerAvatar,
       badgeHtml: authBadge,
       subHtml,
+      presenceDotHtml,
+      modeSegHtml,
+      quotaPillHtml,
+      limitBannerHtml,
       extraHeaderActionsHtml: extraActions,
       drawerHtml:
         isCue && cueShowTokenPaste ? `<div class="cue-direct-drawer">${pasteSection}</div>` : "",
-      emptyTitle: `${provider.shortName} Native ${isCue ? "" : "Lightweight "}Chat Ready`,
+      emptyTitle: `${provider.shortName} Native ${isPureNative ? "" : "Lightweight "}Chat Ready`,
       emptyDesc: isCue
-        ? "Send a message to chat directly with streaming protocol replies, or switch to Groups for multi-model collaboration."
-        : "WebView is closed to save memory; click \"WebView\" at the top right anytime for interactive auth or web actions.",
+        ? "Send a message to chat directly with streaming replies, or switch to Groups for multi-model collaboration."
+        : isXiaodou
+          ? "Connected directly to Xiaodou native protocol with real-time streaming for direct and group chats."
+          : "WebView is closed to save memory; switch back to WebView anytime for interactive auth or web actions.",
       isModal,
-      canSwitchWebView: !isCue,
-      logoutBtnHtml: isCue
-        ? `<button id="cue-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>Sign Out</button>`
-        : "",
+      canSwitchWebView: !isPureNative,
+      logoutBtnHtml: isDesktopBar
+        ? ""
+        : isCue
+          ? `<button id="cue-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>Sign Out</button>`
+          : isXiaodou
+            ? `<button id="xiaodou-logout-btn" class="btn danger-outline" type="button" ${cueStageBusy ? "disabled" : ""}>Sign Out</button>`
+            : "",
     });
+  }
+
+  if (isXiaodou) {
+    const qr = xiaodouQrState?.uuid === acc.uuid ? xiaodouQrState : null;
+    const qrStatus = qr?.status ?? "loading";
+    const qrFailed = qrStatus === "expired" || qrStatus === "refused" || qrStatus === "error";
+    const qrStatusLabel =
+      qrStatus === "scanned"
+        ? "QR scanned; confirm login on your phone"
+        : qrStatus === "confirmed"
+          ? "Syncing Xiaodou account info…"
+          : qr?.message || (qrStatus === "loading" ? "Loading Xiaodou QR code…" : "Scan with Douyin / Doubao / Xiaodou App");
+    const smsTabHtml = `
+      <div class="xiaodou-sms-form">
+        <div class="cue-stage-desc" style="margin:0;">Click below to open the official Xiaodou auth window and sign in with phone + SMS code.</div>
+        ${xiaodouSmsHint ? `<div id="xiaodou-sms-hint" class="xiaodou-sms-hint">${escapeHtml(xiaodouSmsHint)}</div>` : ""}
+        <div class="cue-stage-actions">
+          <button id="xiaodou-sso-login-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>Phone + SMS Login</button>
+          <button id="xiaodou-check-login-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>Already Signed In, Sync Now</button>
+        </div>
+      </div>
+    `;
+    const qrTabHtml = `
+      <div class="xiaodou-qr-wrap">
+        <div class="xiaodou-qr-box">
+          ${
+            qr?.qrDataUrl
+              ? `<img src="${escapeHtml(qr.qrDataUrl)}" alt="Xiaodou Login QR" class="xiaodou-qr-img" draggable="false" />`
+              : `<div class="xiaodou-qr-loading"><span class="avatar-spinner"></span><span>Loading…</span></div>`
+          }
+          ${
+            qrStatus === "scanned"
+              ? `<div class="xiaodou-qr-mask"><span>✓ Scanned</span><span>Confirm on phone</span></div>`
+              : qrFailed
+                ? `<div class="xiaodou-qr-mask"><span>${qrStatus === "expired" ? "QR Expired" : qrStatus === "refused" ? "Cancelled" : "Failed"}</span></div>`
+                : ""
+          }
+        </div>
+        <div class="xiaodou-qr-status ${qrFailed ? "err" : ""}">${escapeHtml(qrStatusLabel)}</div>
+      </div>
+      <div class="cue-stage-actions">
+        <button id="xiaodou-qr-refresh-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>Refresh QR</button>
+      </div>
+    `;
+    const cookieTabHtml = `
+      <div class="cue-token-box">
+        <div class="cue-token-head">
+          <span>Import Cookies (Netscape / JSON / Cookie Header)</span>
+        </div>
+        <textarea id="xiaodou-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="Paste cookies containing sessionid / sid_tt..." ${cueStageBusy ? "disabled" : ""}>${escapeHtml(xiaodouCookieDraft)}</textarea>
+        <div class="cue-stage-actions">
+          <button id="xiaodou-import-cookie-btn" class="btn primary" type="button" ${cueStageBusy ? "disabled" : ""}>${cueStageBusy ? "Verifying..." : "Verify & Sign In"}</button>
+        </div>
+      </div>
+    `;
+    const tabBodyHtml =
+      xiaodouLoginTab === "qr"
+        ? qrTabHtml
+        : xiaodouLoginTab === "cookie"
+          ? cookieTabHtml
+          : smsTabHtml;
+    return `
+      <div class="${isModal ? "modal-card cue-stage-modal" : "stage-card cue-stage-card"}" data-xiaodou-uuid="${escapeHtml(acc.uuid)}">
+        ${isModal ? `<div class="cue-modal-top"><span class="cue-modal-title">Xiaodou Protocol Account</span><button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="Close">✕</button></div>` : ""}
+        ${avatarHtml}
+        <div class="cue-stage-heading">
+          <div class="placeholder-title">${escapeHtml(acc.alias)}</div>
+          ${authBadge}
+        </div>
+        <div class="placeholder-desc">
+          Xiaodou uses a pure native protocol channel. Sign in via Phone SMS, QR scan, or Import Cookies.
+        </div>
+        <div class="xiaodou-login-tabs" role="tablist" aria-label="Xiaodou Login Method">
+          <button class="xiaodou-login-tab ${xiaodouLoginTab === "sms" ? "active" : ""}" data-xiaodou-tab="sms" type="button" ${cueStageBusy ? "disabled" : ""}>SMS Code</button>
+          <button class="xiaodou-login-tab ${xiaodouLoginTab === "qr" ? "active" : ""}" data-xiaodou-tab="qr" type="button" ${cueStageBusy ? "disabled" : ""}>QR Login</button>
+          <button class="xiaodou-login-tab ${xiaodouLoginTab === "cookie" ? "active" : ""}" data-xiaodou-tab="cookie" type="button" ${cueStageBusy ? "disabled" : ""}>Import Cookies</button>
+        </div>
+        ${tabBodyHtml}
+        <div class="cue-meta-rows">
+          ${effectiveProxy ? `<div class="modal-hint">Protocol proxy: <code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
+        </div>
+        ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
+      </div>
+    `;
   }
 
   const primaryActions = supportsNativeSheet
@@ -3952,6 +5647,22 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     }
   }
 
+  if (provider.id === "xiaodou" && state.activeAccount?.providerId === "xiaodou") {
+    const activeXd = state.accounts.find(
+      (a) => a.providerId === "xiaodou" && a.uuid === state.activeAccount?.uuid
+    );
+    if (activeXd) {
+      if (activeXd.authState === "authenticated") {
+        return renderNativeDirectStageCard(state, provider, activeXd, false);
+      }
+      return `
+        <main class="right-placeholder">
+          ${renderNativeDirectStageCard(state, provider, activeXd, false)}
+        </main>
+      `;
+    }
+  }
+
   if (
     (provider.id === "hark" || provider.id === "muse") &&
     state.activeAccount?.providerId === provider.id
@@ -4055,6 +5766,7 @@ function memberProviderTag(providerId: string): string {
   if (providerId === "muse") return "Muse";
   if (providerId === "hark") return "Hark";
   if (providerId === "cue") return "Cue";
+  if (providerId === "xiaodou") return "Xiaodou";
   if (providerId === "api") return "API";
   if (providerId === "cli") return "CLI";
   return providerId;
@@ -4439,98 +6151,6 @@ function formatComposerHintText(
   return "Send to all members (type @ to mention, Enter to send, Shift+Enter for newline)";
 }
 
-function renderGroupMiddleContent(state: ManagerSnapshot, provider: ProviderInfo): string {
-  const noticeHtml = renderNoticeBarHtml(state);
-
-  const extCount = (state.externalAgents ?? []).length;
-
-  const listBody =
-    state.groupChats.length === 0
-      ? `
-        <div class="empty-list">
-          <div class="empty-icon-circle">${ICON_GROUP}</div>
-          <div>No group chats</div>
-          <div>Click "+ Create Group" above to collaborate across web accounts and API / CLI members.</div>
-        </div>
-      `
-      : state.groupChats
-          .map((g) => {
-            const active = state.activeGroupId === g.id;
-            const hasNeedsAuth = groupHasNeedsAuth(g);
-            const isStreaming = g.messages.some(
-              (m) => m.status === "queued" || m.status === "sending" || m.status === "streaming"
-            );
-            const lastMsg = g.messages[g.messages.length - 1];
-            const lastSenderName = lastMsg
-              ? resolveGroupMessageSenderName(state, lastMsg)
-              : "";
-            const preview = lastMsg
-              ? lastMsg.status === "needs_auth"
-                ? `[Auth Needed] ${lastSenderName}`
-                : lastMsg.role === "user"
-                  ? `Me: ${lastMsg.content}`
-                  : lastMsg.status === "queued"
-                    ? `${lastSenderName}: Queued…`
-                    : lastMsg.content
-                      ? `${lastSenderName}: ${lastMsg.content}`
-                      : `${lastSenderName} is replying…`
-              : `${g.members.length} members · Tap to start`;
-
-            const avatarStack = g.members
-              .slice(0, 3)
-              .map((m) => {
-                const meta = resolveMemberMeta(state, m);
-                return renderMemberAvatarNode(
-                  state,
-                  meta.acc,
-                  meta.alias || "Member",
-                  "group-mini-avatar",
-                  meta.ext?.kind
-                );
-              })
-              .join("");
-
-            return `
-              <div class="group-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
-                <div class="group-avatar-stack">
-                  ${avatarStack || `<div class="avatar custom group-mini-avatar">G</div>`}
-                </div>
-                <div class="group-row-meta">
-                  <div class="group-row-top">
-                    <span class="account-alias">${escapeHtml(g.name)}</span>
-                    <span class="group-count-pill">${g.members.length}</span>
-                    ${hasNeedsAuth ? `<span class="quota-warning-badge low">Auth</span>` : isStreaming ? `<span class="loading-status-badge">Replying</span>` : ""}
-                  </div>
-                  <div class="group-row-preview">${escapeHtml(preview)}</div>
-                </div>
-                <div class="row-ops">
-                  <button class="action-icon-btn" data-edit-group-id="${escapeHtml(g.id)}" title="Edit group members & name" type="button">${ICON_EDIT}</button>
-                  <button class="action-icon-btn danger" data-delete-group-id="${escapeHtml(g.id)}" title="Delete group chat" type="button">${ICON_TRASH}</button>
-                </div>
-              </div>
-            `;
-          })
-          .join("");
-
-  return `
-    <div class="column-header">
-      <div class="provider-title-wrap">
-        <span class="provider-title">Multi-Account Groups</span>
-        ${state.groupChats.length > 0 ? `<span class="count-badge">${state.groupChats.length}</span>` : ""}
-      </div>
-      <div class="header-actions">
-        ${isMobilePlatform(state.platform) ? `<button id="settings-btn" class="ghost-icon-btn" type="button" title="App settings">${ICON_SETTINGS}</button>` : ""}
-        <button id="manage-external-agents-btn" class="icon-btn ext-header-btn" type="button" title="Manage OpenAI API & Local CLI members">API/CLI${extCount > 0 ? ` (${extCount})` : ""}</button>
-        <button id="create-group-btn" class="icon-btn primary" type="button">+ Create Group</button>
-      </div>
-    </div>
-    ${noticeHtml}
-    <div class="account-list">${listBody}</div>
-    ${renderDownloadToast()}
-    ${renderModal(state, provider)}
-  `;
-}
-
 function getLatestRoundCompletedReplies(
   state: ManagerSnapshot,
   group: GroupChatRecord
@@ -4694,7 +6314,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               : "";
             if (msg.role === "user") {
               const targetSummary =
-                msg.targets.length > 0 && msg.targets.length < activeGroup.members.length
+                !msg.content.includes("@") &&
+                msg.targets.length > 0 &&
+                msg.targets.length < activeGroup.members.length
                   ? `<div class="group-msg-targets">@${msg.targets
                       .map((t) => {
                         const meta = resolveMemberMeta(state, t);
@@ -4850,15 +6472,77 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           })
           .join("");
 
-  return `
-    <main class="group-chat-stage">
-      <div class="group-chat-header">
-        <div class="group-header-main">
-          <div class="group-header-title-row">
-            ${isMobilePlatform(state.platform) ? `<button id="mobile-group-back-btn" class="ghost-icon-btn mobile-group-back-btn" type="button" title="Back to groups">←</button>` : ""}
-            <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
-            <span class="count-badge">${activeGroup.members.length} members</span>
+  const isMobile = isMobilePlatform(state.platform);
+  const selectedTargetLabel =
+    selectedTargets.length === 0 && selectedAutoChannels.length === 0
+      ? "Everyone"
+      : selectedTargets.length + selectedAutoChannels.length === 1
+        ? selectedTargets[0]
+          ? `@${resolveMemberMeta(state, selectedTargets[0]).alias}`
+          : `${selectedAutoChannels[0].label}(Auto)`
+        : `${selectedTargets.length + selectedAutoChannels.length} selected`;
+  const desktopTargetChipsHtml = targetCategories
+    .map((cat) => {
+      const allCatSelected =
+        cat.items.length > 0 &&
+        cat.items.every((m) => selectedTargets.some((t) => sameAccountKey(t, m.key)));
+      const isAutoActive = selectedAutoIds.includes(cat.id);
+      const autoBtnHtml =
+        cat.items.length >= 2
+          ? `<button class="group-target-chip target-auto-chip ${isAutoActive ? "active" : ""}" data-group-target-auto="${escapeHtml(cat.id)}" type="button">Auto</button>`
+          : "";
+      return `
+        <div class="target-category-group">
+          <button class="target-category-badge ${allCatSelected || isAutoActive ? "active" : ""}" data-group-target-cat="${escapeHtml(cat.id)}" title="${escapeHtml(cat.label)}" type="button">${renderCategoryIcon(state, cat)}</button>
+          <div class="target-category-items">
+            ${autoBtnHtml}
+            ${cat.items
+              .map((m) => {
+                const selectedIdx = selectedTargets.findIndex((t) => sameAccountKey(t, m.key));
+                const activeTarget = selectedIdx >= 0;
+                const orderPrefix = workflowMode === "review" && activeTarget ? `${selectedIdx + 1}·` : "";
+                return `<button class="group-target-chip ${activeTarget ? "active" : ""}" data-group-target-provider="${escapeHtml(m.key.providerId)}" data-group-target-uuid="${escapeHtml(m.key.uuid)}" type="button">${orderPrefix}@${escapeHtml(m.alias)}</button>`;
+              })
+              .join("")}
           </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const desktopHeaderHtml = `
+    <div class="group-chat-header wx-group-header" data-wx-drag="1">
+      <div class="group-header-main" data-wx-drag="1">
+        <div class="group-header-title-row" data-wx-drag="1">
+          ${renderDesktopPaneToggleGroup()}
+          <h2 class="group-chat-title">${escapeHtml(activeGroup.name)}</h2>
+          <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
+        </div>
+      </div>
+      <div class="group-header-actions wx-group-hdr-ops">
+        <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="Search group messages">${ICON_SEARCH}</button>
+        <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="Shared Context & Skills">Knowledge${knowledgeCount > 0 ? ` (${knowledgeCount})` : ""}</button>
+      </div>
+    </div>
+  `;
+
+  const mobileHeaderHtml = `
+    <div class="group-chat-header wx-mob-group-header">
+      <div class="wx-mob-group-top-row">
+        <div class="wx-mob-group-left">
+          <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="Back to chats">←</button>
+          <h2 class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</h2>
+          <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
+        </div>
+        <div class="wx-mob-group-right">
+          <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="Search group messages">${ICON_SEARCH}</button>
+          <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupToolsOpen ? "active" : ""}" type="button" title="Members & tools">${ICON_MORE_DOTS}</button>
+        </div>
+      </div>
+      ${
+        mobileGroupToolsOpen
+          ? `
+        <div class="wx-mob-group-tools-drawer">
           <div class="group-member-bar">
             ${groupByMemberCategory(state, memberEntries)
               .map(
@@ -4894,28 +6578,37 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               )
               .join("")}
           </div>
+          <div class="group-header-actions wx-mob-group-ops">
+            ${
+              newTopicConfirmGroupId === activeGroup.id
+                ? `
+                  <div class="new-topic-confirm">
+                    <span class="new-topic-confirm-label">Start New Topic:</span>
+                    <button id="group-new-topic-keep-btn" class="btn primary" type="button">Keep Context</button>
+                    <button id="group-new-topic-clean-btn" class="btn" type="button">Clear All</button>
+                    <button id="group-new-topic-cancel-btn" class="btn" type="button">Cancel</button>
+                  </div>
+                `
+                : `
+                  <button id="group-new-topic-btn" class="btn" type="button">New Topic</button>
+                  ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button">${ICON_PIN}<span>Pin Round</span></button>` : ""}
+                  <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">Knowledge${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
+                  <button id="group-edit-members-btn" class="btn" type="button">Edit Members</button>
+                  <button id="group-export-md-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>Export</button>
+                  <button id="group-clear-msgs-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>Clear</button>
+                `
+            }
+          </div>
         </div>
-        <div class="group-header-actions">
-          ${newTopicConfirmGroupId === activeGroup.id
-            ? `
-              <div class="new-topic-confirm">
-                <span class="new-topic-confirm-label">Start New Topic:</span>
-                <button id="group-new-topic-keep-btn" class="btn primary" type="button" title="Clear messages and start fresh chats while keeping shared context & skills">Keep Context</button>
-                <button id="group-new-topic-clean-btn" class="btn" type="button" title="Clear messages and shared context, keeping skills & roles">Clear All</button>
-                <button id="group-new-topic-cancel-btn" class="btn" type="button">Cancel</button>
-              </div>
-            `
-            : `
-          <button id="group-search-toggle-btn" class="btn ${groupSearchOpen ? "primary" : ""}" type="button" title="Search group messages">${ICON_SEARCH}</button>
-          <button id="group-export-md-btn" class="btn" type="button" title="Export as Markdown" ${activeGroup.messages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
-          <button id="group-new-topic-btn" class="btn" type="button" title="Clear messages and start fresh sessions for all web members">New Topic</button>
-          ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button" title="Summarize and pin the latest round conclusions to shared context">${ICON_PIN}<span>Pin Round</span></button>` : ""}
-          <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">Context &amp; Skills${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
-          <button id="group-edit-members-btn" class="btn" type="button">Edit Members</button>
-          <button id="group-clear-msgs-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>Clear Chat</button>
-            `}
-        </div>
-      </div>
+      `
+          : ""
+      }
+    </div>
+  `;
+
+  return `
+    <main class="group-chat-stage">
+      ${isMobile ? mobileHeaderHtml : desktopHeaderHtml}
       ${
         groupSearchOpen
           ? `<div class="chat-search-bar">
@@ -4926,7 +6619,57 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           : ""
       }
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
-      <div class="group-composer">
+      <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
+        ${
+          !isMobile
+            ? `
+          <div class="wx-composer-toolbar">
+            <div class="wx-toolbar-left">
+              <div class="workflow-mode-group compact">
+                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">Parallel</button>
+                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">Review</button>
+                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">Relay</button>
+              </div>
+              ${
+                workflowMode === "a2a_relay"
+                  ? `<div class="workflow-hops-group compact">
+                      <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">1</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">2</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">3</button>
+                    </div>`
+                  : ""
+              }
+              <button id="wx-group-target-popover-btn" class="wx-toolbar-chip ${selectedTargets.length > 0 || selectedAutoChannels.length > 0 || groupTargetPopoverOpen ? "active" : ""}" type="button" title="Select target members (or type @)">@ ${escapeHtml(selectedTargetLabel)}</button>
+            </div>
+            <div class="wx-toolbar-right">
+              ${
+                newTopicConfirmGroupId === activeGroup.id
+                  ? `<div class="new-topic-confirm compact">
+                      <button id="group-new-topic-keep-btn" class="btn primary" type="button">Keep Context</button>
+                      <button id="group-new-topic-clean-btn" class="btn" type="button">Clear All</button>
+                      <button id="group-new-topic-cancel-btn" class="btn" type="button">Cancel</button>
+                    </div>`
+                  : `<button id="group-new-topic-btn" class="wx-toolbar-chip" type="button" title="Clear messages and start fresh web sessions">New Topic</button>
+                     ${canPinRound ? `<button id="group-pin-round-btn" class="wx-toolbar-chip" type="button" title="Pin latest round conclusions to shared context">${ICON_PIN}<span>Pin Round</span></button>` : ""}`
+              }
+            </div>
+          </div>
+          ${
+            groupTargetPopoverOpen
+              ? `<div class="wx-target-popover">
+                  <div class="wx-target-popover-head">
+                    <span>${escapeHtml(targetHint)}</span>
+                    <button id="wx-target-popover-close" class="wx-drawer-close" type="button">×</button>
+                  </div>
+                  <div class="group-target-chips grouped">
+                    <button class="group-target-chip ${selectedTargets.length === 0 && selectedAutoIds.length === 0 ? "active" : ""}" data-group-target="all" type="button">All Members</button>
+                    ${desktopTargetChipsHtml}
+                  </div>
+                </div>`
+              : ""
+          }
+          `
+            : `
         <div class="group-workflow-bar">
           <div class="workflow-mode-group">
             <span class="workflow-label">Mode</span>
@@ -4998,6 +6741,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             .join("")}
         </div>
         <div id="group-target-hint" class="group-composer-hint">${escapeHtml(targetHint)}</div>
+        `
+        }
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
           <div class="group-input-row">
@@ -5045,7 +6790,9 @@ function render(): void {
     "cue-direct-input",
     "direct-search-input",
     "cue-token-input",
+    "mobile-messages-search",
     "mobile-contact-search",
+    "desktop-search-input",
   ]);
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
@@ -5070,10 +6817,12 @@ function render(): void {
     Boolean(snapshot.activeGroupId && snapshot.groupChats.some((g) => g.id === snapshot!.activeGroupId));
 
   if (isMobile) {
+    syncDesktopNoticeAutoDismiss(snapshot);
     if (showMobileGroupStage) {
       root.innerHTML = `
-        <div class="mobile-shell">
+        <div class="mobile-shell wx-mobile">
           ${renderGroupRightStage(snapshot)}
+          ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
@@ -5086,11 +6835,11 @@ function render(): void {
             ? renderMobileMeTab(snapshot)
             : renderMobileContactsTab(snapshot);
       root.innerHTML = `
-        <div class="mobile-shell mobile-im-shell">
+        <div class="mobile-shell mobile-im-shell wx-mobile">
           <div class="mobile-im-body">${mobileBodyHtml}</div>
           <nav class="mobile-bottom-nav" aria-label="Main Navigation">
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
-              <span class="mobile-nav-icon">${ICON_GROUP}${anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
+              <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">Chats</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
@@ -5102,84 +6851,25 @@ function render(): void {
               <span class="mobile-nav-label">Me</span>
             </button>
           </nav>
+          ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
         </div>
       `;
     }
   } else {
+    syncDesktopNoticeAutoDismiss(snapshot);
     root.innerHTML = `
-      <div class="desktop-shell">
-        <aside class="service-rail">
-          <div class="rail-brand" title="Multi-Agent Account Manager">
-            <img src="/logos/app-logo.svg" alt="Multi-Agent Account Manager" class="rail-brand-img" draggable="false" />
-          </div>
-          <div class="rail-divider"></div>
-          <div class="rail-providers">
-            <button id="group-chat-rail-btn" class="rail-btn ${isGroupsView ? "active" : ""}" title="Multi-account group chat (desktop)" type="button">
-              <div class="rail-logo-box rail-group-icon">${ICON_GROUP}${anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</div>
-              <span class="rail-label">Groups</span>
-            </button>
-            <div class="rail-divider"></div>
-            ${snapshot.providers
-              .map(
-                (p) => `
-                <button class="rail-btn ${!isGroupsView && p.id === provider.id ? "active" : ""} ${!p.enabled ? "disabled" : ""}" data-provider="${escapeHtml(p.id)}" title="${escapeHtml(p.name)}" type="button">
-                  <div class="rail-logo-box">${renderProviderLogo(p, "rail-logo-img")}</div>
-                  <span class="rail-label">${escapeHtml(p.shortName)}</span>
-                  ${!p.enabled ? `<span class="rail-pending-tag">Soon</span>` : ""}
-                </button>
-              `
-              )
-              .join("")}
-          </div>
-          <div class="rail-footer">
-            <button
-              id="sync-btn"
-              class="rail-util-btn"
-              title="Cross-device encrypted sync"
-              type="button"
-            >
-              ${ICON_SYNC}
-              <span class="rail-util-label">Sync</span>
-            </button>
-            <button
-              id="settings-btn"
-              class="rail-util-btn ${snapshot.globalShortcutError ? "has-warn" : ""}"
-              title="${snapshot.globalShortcutError ? escapeHtml(snapshot.globalShortcutError) : "Tray & global shortcut settings"}"
-              type="button"
-            >
-              ${ICON_SETTINGS}
-              <span class="rail-util-label">Settings</span>
-              ${snapshot.globalShortcutError ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}
-            </button>
-            <button
-              id="theme-toggle-btn"
-              class="rail-util-btn"
-              title="Theme: ${themeLabel(themeMode)} (click to switch)"
-              type="button"
-            >
-              ${themeIcon(themeMode)}
-              <span class="rail-util-label">${themeLabel(themeMode)}</span>
-            </button>
-            <button
-              id="check-update-btn"
-              class="rail-util-btn ${updateState.result?.hasUpdate ? "has-update" : ""}"
-              title="${updateState.result?.hasUpdate ? `Update v${escapeHtml(updateState.result.latestVersion)} available (click to update)` : "Check for updates"}"
-              type="button"
-            >
-              ${ICON_UPDATE}
-              <span class="rail-util-label">${updateState.result?.hasUpdate ? "New" : "Update"}</span>
-              ${updateState.result?.hasUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}
-            </button>
-          </div>
-        </aside>
-        <section class="middle-column">
-          ${isGroupsView ? renderGroupMiddleContent(snapshot, provider) : renderMiddleContent(snapshot, provider)}
-        </section>
-        ${isGroupsView ? renderGroupRightStage(snapshot) : renderRightStage(snapshot, provider)}
+      <div class="desktop-shell wx-desktop ${snapshot.platform === "windows" ? "is-windows" : snapshot.platform === "macos" ? "is-macos" : ""}">
+        ${renderDesktopLeftRail(snapshot)}
+        ${renderDesktopMiddleColumn(snapshot, provider)}
+        ${renderDesktopStageArea(snapshot, provider, isGroupsView)}
+        ${renderDesktopNoticeToast(snapshot)}
+        ${renderDownloadToast()}
+        ${renderModal(snapshot, provider)}
       </div>
     `;
+    applyDesktopSidebarDom(false);
   }
 
   bindEvents(snapshot, provider);
@@ -5246,6 +6936,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     if (
+      viewMode === "provider" &&
+      !state.activeGroupId &&
       state.activeAccount?.providerId === targetPid &&
       state.activeAccount?.uuid === uuid &&
       !isMobilePlatform(state.platform)
@@ -5294,6 +6986,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!next || mobileTab === next) return;
       mobileTab = next;
       mobileQuickMenuOpen = false;
+      mobileGroupToolsOpen = false;
       mobileGroupListOpen = true;
       render();
     });
@@ -5349,6 +7042,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  const mobileMsgSearchInput = document.querySelector<HTMLInputElement>("#mobile-messages-search");
+  mobileMsgSearchInput?.addEventListener("input", () => {
+    mobileMessagesQuery = mobileMsgSearchInput.value;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#mobile-messages-search-clear")?.addEventListener("click", () => {
+    mobileMessagesQuery = "";
+    rerenderPreservingScroll();
+  });
+
   const mobileSearchInput = document.querySelector<HTMLInputElement>("#mobile-contact-search");
   mobileSearchInput?.addEventListener("input", () => {
     mobileContactQuery = mobileSearchInput.value;
@@ -5376,6 +7080,343 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLElement>("[data-desktop-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.desktopTab as DesktopTab | undefined;
+      if (!next || desktopTab === next) return;
+      desktopTab = next;
+      desktopQuickMenuOpen = false;
+      rerenderPreservingScroll();
+    });
+  });
+
+  const desktopSearchInput = document.querySelector<HTMLInputElement>("#desktop-search-input");
+  desktopSearchInput?.addEventListener("input", () => {
+    desktopSearchQuery = desktopSearchInput.value;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#desktop-search-clear")?.addEventListener("click", () => {
+    desktopSearchQuery = "";
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    desktopQuickMenuOpen = !desktopQuickMenuOpen;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#desktop-quick-backdrop")?.addEventListener("click", () => {
+    desktopQuickMenuOpen = false;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-desktop-quick-add]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const targetPid = btn.dataset.desktopQuickAdd as ProviderId | undefined;
+      desktopQuickMenuOpen = false;
+      if (!targetPid) return;
+      await openAddModalForProvider(targetPid);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-desktop-add-provider]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const targetPid = btn.dataset.desktopAddProvider as ProviderId | undefined;
+      if (!targetPid) return;
+      await openAddModalForProvider(targetPid);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-desktop-quick-action]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const action = btn.dataset.desktopQuickAction;
+      desktopQuickMenuOpen = false;
+      if (action === "create-group") {
+        await openCreateGroupModal(state);
+      } else if (action === "external") {
+        await openExternalAgentsModal();
+      } else if (action === "proxy-pool") {
+        await openProxyPoolModal();
+      } else if (action === "sync") {
+        await openSyncModal();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-desktop-group]").forEach((head) => {
+    head.addEventListener("click", () => {
+      const groupKey = head.dataset.toggleDesktopGroup;
+      if (!groupKey) return;
+      toggleDesktopCollapsedGroup(groupKey);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-desktop-pin-id]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const itemId = btn.dataset.desktopPinId;
+      if (!itemId) return;
+      toggleDesktopPin(itemId);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-desktop-ext-id]").forEach((row) => {
+    row.addEventListener("click", async () => {
+      if (modal.kind !== "none") return;
+      const eid = row.dataset.desktopExtId;
+      const ext = (state.externalAgents ?? []).find((e) => e.id === eid);
+      if (!ext) return;
+      const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+      cueStageError = "";
+      viewMode = "provider";
+      await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
+    });
+  });
+
+  document.querySelector("#desktop-drawer-toggle-btn")?.addEventListener("click", () => {
+    void setDesktopDrawerOpen(!desktopDrawerOpen);
+  });
+
+  document.querySelector("#desktop-drawer-close-btn")?.addEventListener("click", () => {
+    void setDesktopDrawerOpen(false);
+  });
+
+  const syncDrawerIfNeeded = () => {
+    if (!desktopDrawerOpen) return;
+    const hasDrawerEl = Boolean(document.querySelector(".wx-detail-drawer"));
+    if (canShowDesktopDrawer() !== hasDrawerEl) {
+      rerenderPreservingScroll();
+    }
+  };
+
+  document.querySelectorAll<HTMLButtonElement>("[data-toggle-desktop-pane]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const pane = btn.dataset.toggleDesktopPane;
+      if (pane === "rail") {
+        desktopSidebarLayout.railVisible = !desktopSidebarLayout.railVisible;
+      } else if (pane === "list") {
+        desktopSidebarLayout.listVisible = !desktopSidebarLayout.listVisible;
+      } else {
+        return;
+      }
+      saveDesktopSidebarLayout();
+      applyDesktopSidebarDom(true);
+      syncDesktopLeftPaneWidthToBackend(true);
+      syncDrawerIfNeeded();
+    });
+  });
+
+  const attachColResizer = (
+    el: HTMLElement | null,
+    onMove: (dx: number, startRail: number, startList: number) => void,
+    onReset: () => void
+  ) => {
+    if (!el) return;
+    el.addEventListener("dblclick", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onReset();
+      saveDesktopSidebarLayout();
+      applyDesktopSidebarDom(true);
+      syncDesktopLeftPaneWidthToBackend(true);
+      syncDrawerIfNeeded();
+    });
+    el.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || modal.kind !== "none") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      el.setPointerCapture(ev.pointerId);
+      el.classList.add("dragging");
+      document.body.classList.add("wx-col-resizing");
+      const startX = ev.clientX;
+      const startRail = desktopSidebarLayout.railWidth;
+      const startList = desktopSidebarLayout.listWidth;
+      const handleMove = (mv: PointerEvent) => {
+        onMove(mv.clientX - startX, startRail, startList);
+        applyDesktopSidebarDom(false);
+        syncDesktopLeftPaneWidthToBackend(false);
+      };
+      const handleUp = () => {
+        el.classList.remove("dragging");
+        document.body.classList.remove("wx-col-resizing");
+        el.removeEventListener("pointermove", handleMove);
+        el.removeEventListener("pointerup", handleUp);
+        el.removeEventListener("pointercancel", handleUp);
+        saveDesktopSidebarLayout();
+        applyDesktopSidebarDom(false);
+        syncDesktopLeftPaneWidthToBackend(true);
+        syncDrawerIfNeeded();
+      };
+      el.addEventListener("pointermove", handleMove);
+      el.addEventListener("pointerup", handleUp);
+      el.addEventListener("pointercancel", handleUp);
+    });
+  };
+
+  attachColResizer(
+    document.querySelector<HTMLElement>("#wx-rail-resizer"),
+    (dx, startRail) => {
+      const raw = startRail + dx;
+      if (raw < DESKTOP_RAIL_COLLAPSE_THRESHOLD) {
+        desktopSidebarLayout.railVisible = false;
+      } else {
+        desktopSidebarLayout.railVisible = true;
+        desktopSidebarLayout.railWidth = Math.max(
+          DESKTOP_RAIL_MIN_W,
+          Math.min(DESKTOP_RAIL_MAX_W, Math.round(raw))
+        );
+      }
+    },
+    () => {
+      desktopSidebarLayout.railVisible = true;
+      desktopSidebarLayout.railWidth = DESKTOP_RAIL_DEFAULT_W;
+    }
+  );
+
+  attachColResizer(
+    document.querySelector<HTMLElement>("#wx-list-resizer"),
+    (dx, _startRail, startList) => {
+      const raw = startList + dx;
+      if (raw < DESKTOP_LIST_COLLAPSE_THRESHOLD) {
+        desktopSidebarLayout.listVisible = false;
+      } else {
+        desktopSidebarLayout.listVisible = true;
+        desktopSidebarLayout.listWidth = Math.max(
+          DESKTOP_LIST_MIN_W,
+          Math.min(DESKTOP_LIST_MAX_W, Math.round(raw))
+        );
+      }
+    },
+    () => {
+      desktopSidebarLayout.listVisible = true;
+      desktopSidebarLayout.listWidth = DESKTOP_LIST_DEFAULT_W;
+    }
+  );
+
+  document.querySelector("#drawer-group-edit-btn")?.addEventListener("click", async () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g) await openEditGroupModal(g);
+  });
+
+  document.querySelector("#drawer-group-edit-add-btn")?.addEventListener("click", async () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g) await openEditGroupModal(g);
+  });
+
+  document.querySelector("#drawer-group-knowledge-btn")?.addEventListener("click", async () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g) await openGroupKnowledgeModal(g);
+  });
+
+  document.querySelector("#drawer-group-export-btn")?.addEventListener("click", () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g && g.messages.length > 0) {
+      void exportConversationMarkdown(`${g.name}.md`, `Group: ${g.name}`, g.messages);
+    }
+  });
+
+  document.querySelector("#drawer-group-clear-btn")?.addEventListener("click", async () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g) await callCommand("clear_group_messages", { groupId: g.id });
+  });
+
+  document.querySelector("#drawer-group-delete-btn")?.addEventListener("click", async () => {
+    const g =
+      state.groupChats.find((x) => x.id === state.activeGroupId) ??
+      state.groupChats[0];
+    if (g) await setModal({ kind: "delete-group", group: g });
+  });
+
+  document.querySelector("#drawer-ext-edit-btn")?.addEventListener("click", async () => {
+    const ext = findExternalAgent(state, state.activeAccount);
+    if (ext) await openExternalAgentsModal(ext);
+  });
+
+  document.querySelector("#wx-group-target-popover-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    groupTargetPopoverOpen = !groupTargetPopoverOpen;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#wx-target-popover-close")?.addEventListener("click", () => {
+    groupTargetPopoverOpen = false;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#community-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    void openCommunityModal(false);
+  });
+
+  document.querySelector("#update-community-btn")?.addEventListener("click", () => {
+    void openCommunityModal(false);
+  });
+
+  document.querySelector("#community-refresh-btn")?.addEventListener("click", () => {
+    if (modal.kind === "community" && !modal.loading) {
+      void openCommunityModal(true);
+    }
+  });
+
+  document.querySelector("#community-copy-wechat-btn")?.addEventListener("click", (ev) => {
+    const btn = ev.currentTarget as HTMLButtonElement;
+    const wechatId = btn.dataset.copyWechat ?? "";
+    void copyTextWithFlash(wechatId, btn, "Group ID copied");
+  });
+
+  document.querySelector("#community-open-github-btn")?.addEventListener("click", async (ev) => {
+    const url = (ev.currentTarget as HTMLButtonElement).dataset.githubUrl;
+    if (!url) return;
+    await invoke("open_external_url", { url }).catch(() => {});
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-wx-drag]").forEach((el) => {
+    el.addEventListener("mousedown", (ev) => {
+      if (isMobilePlatform(state.platform) || ev.button !== 0 || modal.kind !== "none") return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target?.closest(
+          "button, a, input, textarea, select, [role='button'], [role='menu'], .wx-search-box, .wx-mode-seg, .wx-pane-toggle-group, .wx-col-resizer"
+        )
+      ) {
+        return;
+      }
+      if (ev.detail === 2) {
+        void invoke("window_control", { action: "toggle_maximize" }).catch(() => {});
+      } else {
+        void invoke("window_control", { action: "start_dragging" }).catch(() => {});
+      }
+    });
+  });
+
+  document.querySelector("#win-minimize-btn")?.addEventListener("click", () => {
+    void invoke("window_control", { action: "minimize" }).catch(() => {});
+  });
+  document.querySelector("#win-maximize-btn")?.addEventListener("click", () => {
+    void invoke("window_control", { action: "toggle_maximize" }).catch(() => {});
+  });
+  document.querySelector("#win-close-btn")?.addEventListener("click", () => {
+    void invoke("window_control", { action: "close" }).catch(() => {});
+  });
+
   document.querySelector("#group-chat-rail-btn")?.addEventListener("click", async () => {
     if (viewMode === "groups") {
       if (isMobilePlatform(state.platform) && !mobileGroupListOpen) {
@@ -5394,8 +7435,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#mobile-group-back-btn")?.addEventListener("click", () => {
+    mobileGroupToolsOpen = false;
     mobileGroupListOpen = true;
     render();
+  });
+
+  document.querySelector("#mobile-group-tools-toggle-btn")?.addEventListener("click", () => {
+    mobileGroupToolsOpen = !mobileGroupToolsOpen;
+    rerenderPreservingScroll();
   });
 
   document.querySelectorAll<HTMLElement>("[data-provider]").forEach((btn) => {
@@ -6873,9 +8920,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   }
 
-  document.querySelector("#smart-switch-btn")?.addEventListener("click", async () => {
+  const handleSmartSwitchProvider = async (targetPid: ProviderId) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
-    const candidates = state.accounts.filter((a) => a.providerId === provider.id);
+    const candidates = state.accounts.filter((a) => a.providerId === targetPid);
     if (candidates.length === 0) return;
     const ranked = [...candidates]
       .filter((a) => scoreAccountAvailability(a, findAccountPageError(state, a)).available)
@@ -6906,6 +8953,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       { providerId: best.providerId, uuid: best.uuid },
       alreadyWarm ? null : { providerId: best.providerId, uuid: best.uuid }
     );
+  };
+
+  document.querySelector("#smart-switch-btn")?.addEventListener("click", async () => {
+    await handleSmartSwitchProvider(provider.id);
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-smart-switch-provider]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const targetPid = (btn.dataset.smartSwitchProvider as ProviderId) || provider.id;
+      await handleSmartSwitchProvider(targetPid);
+    });
   });
 
   document.querySelector("#sort-quota-btn")?.addEventListener("click", async () => {
@@ -6999,7 +9058,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         a.uuid === state.activeAccount?.uuid
     );
     if (!candidate) return null;
-    if (candidate.providerId === "cue" || usesNativeDirectStage(candidate)) {
+    if (candidate.providerId === "cue" || candidate.providerId === "xiaodou" || usesNativeDirectStage(candidate)) {
       return {
         providerId: candidate.providerId,
         uuid: candidate.uuid,
@@ -7345,6 +9404,75 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+    document.querySelector("#xiaodou-logout-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        clearXiaodouAuthDrafts();
+        snapshot = await invoke<ManagerSnapshot>("logout_xiaodou_account", {
+          uuid: activeCueUuid,
+        });
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-xiaodou-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.xiaodouTab as "sms" | "qr" | "cookie" | undefined;
+        if (!tab || xiaodouLoginTab === tab) return;
+        xiaodouLoginTab = tab;
+        cueStageError = "";
+        rerenderPreservingScroll();
+      });
+    });
+
+    document.querySelector("#xiaodou-sso-login-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("open_xiaodou_sso_login", {
+          uuid: activeCueUuid,
+        });
+        xiaodouSmsHint = "Opened official Xiaodou auth window; session will sync after SMS login";
+      });
+    });
+
+    document.querySelector("#xiaodou-check-login-btn")?.addEventListener("click", () => {
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("check_xiaodou_login_status", {
+          uuid: activeCueUuid,
+        });
+        const synced = snapshot.accounts.find(
+          (a) => a.providerId === "xiaodou" && a.uuid === activeCueUuid
+        );
+        if (synced?.authState === "authenticated") {
+          clearXiaodouAuthDrafts();
+        }
+      });
+    });
+
+    document.querySelector("#xiaodou-qr-refresh-btn")?.addEventListener("click", () => {
+      void loadXiaodouQrCode(activeCueUuid);
+    });
+
+    const xdCookieInput = document.querySelector<HTMLTextAreaElement>("#xiaodou-cookie-input");
+    xdCookieInput?.addEventListener("input", () => {
+      xiaodouCookieDraft = xdCookieInput.value;
+      cueStageError = "";
+    });
+
+    document.querySelector("#xiaodou-import-cookie-btn")?.addEventListener("click", () => {
+      const raw = xiaodouCookieDraft.trim();
+      if (!raw) {
+        cueStageError = "Please paste cookies containing sessionid / sid_tt first";
+        rerenderPreservingScroll();
+        return;
+      }
+      void runCueStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+          providerId: "xiaodou",
+          uuid: activeCueUuid,
+          rawCookies: raw,
+        });
+        clearXiaodouAuthDrafts();
+      });
+    });
+
     const cueDirectInput = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
     const submitCueDirect = async () => {
       if (cueDirectSending || document.querySelector("#cue-direct-stop-btn")) return;
@@ -7439,6 +9567,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   }
 
+  ensureXiaodouQrLifecycle(activeDirectTarget);
+
   const activeHarkUuid =
     provider.id === "hark" && state.activeAccount?.providerId === "hark"
       ? state.activeAccount.uuid
@@ -7477,9 +9607,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   }
 
-  document.querySelector("#dismiss-notice-btn")?.addEventListener("click", async () => {
-    await callCommand("dismiss_notice");
+  document.querySelector("#dismiss-notice-btn")?.addEventListener("click", () => {
+    dismissDesktopNoticeNow();
   });
+
+  const topToastEl = document.querySelector("#wx-top-toast");
+  if (topToastEl) {
+    topToastEl.addEventListener("mouseenter", () => {
+      desktopNoticeHovering = true;
+      clearDesktopNoticeTimer();
+    });
+    topToastEl.addEventListener("mouseleave", () => {
+      desktopNoticeHovering = false;
+      const cur = snapshot?.notice?.trim();
+      if (cur) {
+        scheduleDesktopNoticeDismiss(cur);
+      }
+    });
+  }
 
   const toastEl = document.querySelector("#download-toast");
   if (toastEl) {
@@ -7560,18 +9705,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (copyingCookies.has(copyKey)) return;
       copyingCookies.add(copyKey);
       window.clearTimeout(feedbackTimer);
+      const isIconBtn = button.classList.contains("copy-cookie-btn");
+      const defaultText = button.dataset.origLabel ?? (button.textContent?.trim() || "Copy Cookies");
+      if (!isIconBtn && !button.dataset.origLabel) {
+        button.dataset.origLabel = defaultText;
+      }
       button.classList.remove("copied");
       button.dataset.copyLabel = "Copying…";
+      if (!isIconBtn) button.textContent = "Copying…";
       try {
         await invoke<void>("copy_account_cookie", { providerId: targetPid, uuid });
         button.dataset.copyLabel = "Cookies Copied";
+        if (!isIconBtn) button.textContent = "Cookies Copied";
         button.classList.add("copied");
         feedbackTimer = window.setTimeout(() => {
           button.classList.remove("copied");
           button.dataset.copyLabel = "Copy Cookies";
+          if (!isIconBtn) button.textContent = defaultText;
         }, 1800);
       } catch (err) {
         button.dataset.copyLabel = "Copy Cookies";
+        if (!isIconBtn) button.textContent = defaultText;
         if (snapshot) {
           snapshot = { ...snapshot, notice: String(err) };
           rerenderPreservingScroll();
@@ -7688,7 +9842,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((row) => {
     row.addEventListener("dragstart", (ev) => {
-      if (isMobilePlatform(state.platform) || modal.kind !== "none" || state.conflicts.length > 0 || busy) {
+      if (
+        row.getAttribute("draggable") !== "true" ||
+        isMobilePlatform(state.platform) ||
+        modal.kind !== "none" ||
+        state.conflicts.length > 0 ||
+        busy
+      ) {
         ev.preventDefault();
         return;
       }
@@ -8934,8 +11094,19 @@ async function bootstrap(): Promise<void> {
   });
 
   snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  applyTheme();
   syncViewModeFromSnapshot(snapshot);
   render();
+  syncDesktopLeftPaneWidthToBackend(true);
+  let lastDesktopDrawerEligible = canShowDesktopDrawer();
+  window.addEventListener("resize", () => {
+    if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+    const nextEligible = canShowDesktopDrawer();
+    if (nextEligible !== lastDesktopDrawerEligible) {
+      lastDesktopDrawerEligible = nextEligible;
+      rerenderPreservingScroll();
+    }
+  });
   void refreshProxyHealth(snapshot.selectedProviderId);
   setTimeout(() => {
     void runCheckForUpdates(true);
