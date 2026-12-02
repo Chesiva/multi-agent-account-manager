@@ -188,12 +188,12 @@ class AccountWebActivity : AppCompatActivity() {
                   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
                   const targetStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
                   const diffDays = Math.round((targetStart - todayStart) / 86400000);
-                  if (diffDays === 0) return '今天 ' + hhmm + ' 重置';
-                  if (diffDays === 1) return '明天 ' + hhmm + ' 重置';
+                  if (diffDays === 0) return 'Resets today ' + hhmm;
+                  if (diffDays === 1) return 'Resets tomorrow ' + hhmm;
                   if (d.getFullYear() === now.getFullYear()) {
-                    return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
+                    return 'Resets ' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hhmm;
                   }
-                  return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hhmm + ' 重置';
+                  return 'Resets ' + d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hhmm;
                 };
                 const mapHarkSub = (node) => {
                   if (!(location.hostname || '').toLowerCase().endsWith('hark.com')) return null;
@@ -214,19 +214,19 @@ class AccountWebActivity : AppCompatActivity() {
                       const monthlyPct = hasMonthly ? Math.max(0, Math.min(100, Math.round((meters.poolUsed / meters.poolLimit) * 100))) : null;
                       if (hasDaily) {
                         return {
-                          planLabel: shortPlan ? (shortPlan + ' · 每日') : '每日上限',
-                          planValue: '已使用 ' + dailyPct + '%',
+                          planLabel: shortPlan ? (shortPlan + ' · Daily') : 'Daily limit',
+                          planValue: 'Used ' + dailyPct + '%',
                           planSubtext: formatHarkReset(meters.dailyResetsAt),
                           planUsedPercent: dailyPct,
-                          extraLabel: hasMonthly ? '每月上限' : null,
-                          extraValue: hasMonthly ? ('已使用 ' + monthlyPct + '%') : null,
+                          extraLabel: hasMonthly ? 'Monthly limit' : null,
+                          extraValue: hasMonthly ? ('Used ' + monthlyPct + '%') : null,
                           extraSubtext: hasMonthly ? formatHarkReset(meters.poolResetsAt) : null,
                           extraUsedPercent: monthlyPct
                         };
                       }
                       return {
-                        planLabel: shortPlan ? (shortPlan + ' · 每月') : '每月上限',
-                        planValue: '已使用 ' + monthlyPct + '%',
+                        planLabel: shortPlan ? (shortPlan + ' · Monthly') : 'Monthly limit',
+                        planValue: 'Used ' + monthlyPct + '%',
                         planSubtext: formatHarkReset(meters.poolResetsAt),
                         planUsedPercent: monthlyPct,
                         extraLabel: null,
@@ -241,22 +241,22 @@ class AccountWebActivity : AppCompatActivity() {
                   const rem = u.remaining ?? u.remaining_credits ?? u.remainingCredits ?? u.credits_remaining ?? u.creditsRemaining ?? u.balance ?? u.creditBalance ?? u.left;
                   const tot = u.total ?? u.limit ?? u.total_credits ?? u.totalCredits ?? u.max ?? u.allowance;
                   const used = u.used ?? u.used_credits ?? u.usedCredits ?? u.consumed;
-                  const planName = u.plan_name || u.planName || u.plan || node.plan_name || node.planName || node.plan || (typeof node.tier === 'string' ? node.tier : null) || (typeof u.name === 'string' ? u.name : null) || 'Hark 额度';
+                  const planName = u.plan_name || u.planName || u.plan || node.plan_name || node.planName || node.plan || (typeof node.tier === 'string' ? node.tier : null) || (typeof u.name === 'string' ? u.name : null) || 'Hark Quota';
                   if (typeof rem === 'number' || typeof used === 'number') {
                     let usedPct = null;
                     let planVal = '';
                     if (typeof tot === 'number' && tot > 0) {
                       const actualUsed = typeof used === 'number' ? used : (tot - (typeof rem === 'number' ? rem : 0));
                       usedPct = Math.max(0, Math.min(100, Math.round((actualUsed / tot) * 100)));
-                      planVal = '已使用 ' + usedPct + '%';
+                      planVal = 'Used ' + usedPct + '%';
                     } else if (typeof rem === 'number') {
-                      planVal = '剩余 ' + rem;
+                      planVal = rem + ' left';
                     }
                     const resetsAt = u.resets_at ?? u.resetsAt;
                     return {
                       planLabel: String(planName),
                       planValue: planVal,
-                      planSubtext: resetsAt ? ('将在 ' + new Date(resetsAt).toLocaleDateString() + ' 重置') : (u.period ? ('周期: ' + u.period) : null),
+                      planSubtext: resetsAt ? ('Resets ' + new Date(resetsAt).toLocaleDateString()) : (u.period ? ('Period: ' + u.period) : null),
                       planUsedPercent: usedPct,
                       extraLabel: null,
                       extraValue: null,
@@ -283,7 +283,7 @@ class AccountWebActivity : AppCompatActivity() {
                   const planLabel = (typeof s.usageRowLabel === 'string' && s.usageRowLabel.trim())
                     || (typeof s.usage_row_label === 'string' && s.usage_row_label.trim())
                     || tierName
-                    || (subType === 'PAID' ? '订阅版' : subType === 'COMPLIMENTARY' ? '赠送版' : subType === 'FREE' ? '免费版' : '基础额度');
+                    || (subType === 'PAID' ? 'Paid Plan' : subType === 'COMPLIMENTARY' ? 'Complimentary' : subType === 'FREE' ? 'Free Plan' : 'Base Quota');
                   const rawPct = typeof u.percentUsed === 'number' ? u.percentUsed : u.percent_used;
                   const qStatus = u.quotaStatus || u.quota_status || '';
                   let planUsedPercent = null;
@@ -296,11 +296,11 @@ class AccountWebActivity : AppCompatActivity() {
                     || (typeof s.usage_row_value_label === 'string' && s.usage_row_value_label.trim())
                     || '';
                   const planValue = rawVal
-                    || (u.state === 'UNLIMITED' ? '无限额度'
-                      : planUsedPercent !== null ? ('已使用 ' + planUsedPercent + '%')
-                      : qStatus === 'DEPLETED' ? '已用尽'
-                      : qStatus === 'LOW' ? '额度偏低'
-                      : '额度充足');
+                    || (u.state === 'UNLIMITED' ? 'Unlimited'
+                      : planUsedPercent !== null ? ('Used ' + planUsedPercent + '%')
+                      : qStatus === 'DEPLETED' ? 'Depleted'
+                      : qStatus === 'LOW' ? 'Low quota'
+                      : 'Quota available');
                   let planSubtext = (typeof s.statusSubtitle === 'string' && s.statusSubtitle.trim())
                     || (typeof s.status_subtitle === 'string' && s.status_subtitle.trim())
                     || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim())
@@ -312,7 +312,7 @@ class AccountWebActivity : AppCompatActivity() {
                       const ms = rawReset > 100000000000 ? rawReset : rawReset * 1000;
                       const d = new Date(ms);
                       if (!Number.isNaN(d.getTime())) {
-                        planSubtext = '将在 ' + (d.getMonth() + 1) + '月' + d.getDate() + '日重置';
+                        planSubtext = 'Resets ' + (d.getMonth() + 1) + '/' + d.getDate();
                       }
                     }
                   }
@@ -328,12 +328,12 @@ class AccountWebActivity : AppCompatActivity() {
                   if (topupVal || (typeof topupTot === 'number' && topupTot > 0)) {
                     extraLabel = (typeof s.topupRowLabel === 'string' && s.topupRowLabel.trim())
                       || (typeof s.topup_row_label === 'string' && s.topup_row_label.trim())
-                      || '额外的使用额度';
+                      || 'Extra usage';
                     if (typeof topupTot === 'number' && topupTot > 0 && typeof topupBal === 'number') {
                       extraUsedPercent = Math.max(0, Math.min(100, Math.round(((topupTot - topupBal) / topupTot) * 100)));
                     }
-                    extraValue = topupVal || (extraUsedPercent !== null ? ('已使用 ' + extraUsedPercent + '%') : null);
-                    extraSubtext = '从不过期';
+                    extraValue = topupVal || (extraUsedPercent !== null ? ('Used ' + extraUsedPercent + '%') : null);
+                    extraSubtext = 'Never expires';
                   }
                   return {
                     planLabel,
@@ -410,13 +410,13 @@ class AccountWebActivity : AppCompatActivity() {
                     const total = node.total_credits ?? node.monthly_limit ?? node.quota_limit;
                     if (typeof total === 'number' && total > 0) {
                       const pct = Math.max(0, Math.min(100, Math.round((remCredits / total) * 100)));
-                      setQuota('剩余 ' + remCredits + '/' + total, pct);
+                      setQuota('Remaining ' + remCredits + '/' + total, pct);
                     } else {
-                      setQuota('剩余额度 ' + remCredits, null);
+                      setQuota('Remaining ' + remCredits, null);
                     }
                   }
                   if (node.code === 'out_of_credits' || node.error === 'rate_limit_exceeded') {
-                    setQuota('额度已用尽', 0);
+                    setQuota('Quota depleted', 0);
                   }
                   const keys = Object.keys(node);
                   for (let i = 0; i < keys.length && i < 24; i++) {
@@ -864,7 +864,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if ((host === 'app.hark.com' || host.endsWith('.hark.com')) && typeof window.__maamRefreshHarkQuota === 'function') {
                   window.__maamRefreshHarkQuota(false);
                 }
-                let qText = isCustom ? '' : '正在同步额度…';
+                let qText = isCustom ? '' : 'Syncing quota…';
                 let qPct = -1;
                 let qDetailStr = '';
                 let dObj = isCustom ? null : (window.__maamQuotaDetail || null);
@@ -885,22 +885,22 @@ class AccountWebActivity : AppCompatActivity() {
                     const fmtDomReset = (m) => {
                       if (!m || !m[1]) return null;
                       const s = m[1].trim();
-                      return s ? (s.endsWith('重置') ? s : (s + ' 重置')) : null;
+                      return s ? (/reset|重置/i.test(s) ? s : ('Resets ' + s)) : null;
                     };
                     dObj = dPct !== null
                       ? {
-                          planLabel: '每日上限',
-                          planValue: '已使用 ' + dPct + '%',
+                          planLabel: 'Daily limit',
+                          planValue: 'Used ' + dPct + '%',
                           planSubtext: fmtDomReset(mDailyReset),
                           planUsedPercent: dPct,
-                          extraLabel: mPct !== null ? '每月上限' : null,
-                          extraValue: mPct !== null ? ('已使用 ' + mPct + '%') : null,
+                          extraLabel: mPct !== null ? 'Monthly limit' : null,
+                          extraValue: mPct !== null ? ('Used ' + mPct + '%') : null,
                           extraSubtext: mPct !== null ? fmtDomReset(mMonthlyReset) : null,
                           extraUsedPercent: mPct
                         }
                       : {
-                          planLabel: '每月上限',
-                          planValue: '已使用 ' + mPct + '%',
+                          planLabel: 'Monthly limit',
+                          planValue: 'Used ' + mPct + '%',
                           planSubtext: fmtDomReset(mMonthlyReset),
                           planUsedPercent: mPct,
                           extraLabel: null,
@@ -922,9 +922,9 @@ class AccountWebActivity : AppCompatActivity() {
                       if (max > 0) {
                         const pct = Math.max(0, Math.min(100, Math.round((cur / max) * 100)));
                         dObj = {
-                          planLabel: 'Hark 用量',
-                          planValue: '已使用 ' + pct + '%',
-                          planSubtext: '当前 ' + cur + ' / ' + max,
+                          planLabel: 'Hark Usage',
+                          planValue: 'Used ' + pct + '%',
+                          planSubtext: 'Current ' + cur + ' / ' + max,
                           planUsedPercent: pct,
                           extraLabel: null,
                           extraValue: null,
@@ -1078,7 +1078,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         val backBtn = Button(this).apply {
-            text = "← 账号"
+            text = "← Accounts"
             textSize = 13f
             isAllCaps = false
             setOnClickListener {
@@ -1091,7 +1091,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         headerTitleView = TextView(this).apply {
-            text = "正在核验会话…"
+            text = "Verifying session…"
             setTextColor(Color.parseColor("#191919"))
             textSize = 15f
             maxLines = 1
@@ -1105,7 +1105,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         val refreshBtn = Button(this).apply {
-            text = "刷新"
+            text = "Refresh"
             textSize = 13f
             isAllCaps = false
             setOnClickListener {
@@ -1188,7 +1188,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         val closePopupBtn = Button(this).apply {
-            text = "关闭认证"
+            text = "Close Auth"
             textSize = 12f
             isAllCaps = false
             setOnClickListener {
@@ -1244,7 +1244,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         downloadOpenBtn = Button(this).apply {
-            text = "打开"
+            text = "Open"
             textSize = 12f
             isAllCaps = false
             visibility = View.GONE
@@ -1255,7 +1255,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         downloadDirBtn = Button(this).apply {
-            text = "下载目录"
+            text = "Downloads"
             textSize = 12f
             isAllCaps = false
             visibility = View.GONE
@@ -1321,14 +1321,14 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
-        headerTitleView.text = "正在核验会话…"
+        headerTitleView.text = "Verifying session…"
         loadingView.visibility = View.VISIBLE
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "设备系统 WebView 不支持 MULTI_PROFILE",
+                "Device system WebView does not support MULTI_PROFILE",
             )
             closingFromManager = true
             finish()
@@ -1347,7 +1347,7 @@ class AccountWebActivity : AppCompatActivity() {
                 AccountSessionCoordinator.emitSessionFailed(
                     spec.switchSeq,
                     spec.viewInstanceId,
-                    "Android WebView Profile 核对不匹配，已阻止加载",
+                    "Android WebView Profile mismatch; loading blocked",
                 )
                 closingFromManager = true
                 finish()
@@ -1423,7 +1423,7 @@ class AccountWebActivity : AppCompatActivity() {
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
                             spec.viewInstanceId,
-                            "顶层页面来源或资料归属核验未通过，已回退管理页",
+                            "Top-level origin or profile verification failed; returned to manager",
                         )
                         closeAndFinishFromManager()
                         return
@@ -1447,7 +1447,7 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     if (view === mainWebView && currentSpec === spec) {
-                        AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, "账号页面已被系统回收，请重新打开")
+                        AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, "Account page was reclaimed by the system; please reopen")
                         closeAndFinishFromManager()
                     }
                     return true
@@ -1534,7 +1534,7 @@ class AccountWebActivity : AppCompatActivity() {
             AccountSessionCoordinator.emitSessionFailed(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "打开 Android WebView 会话失败: ${t.message ?: t.javaClass.simpleName}",
+                "Failed to open Android WebView session: ${t.message ?: t.javaClass.simpleName}",
             )
             closingFromManager = true
             finish()
@@ -1676,7 +1676,7 @@ class AccountWebActivity : AppCompatActivity() {
                     return
                 }
                 val host = uri.host ?: ""
-                popupDomainLabel.text = "认证域名 · $host"
+                popupDomainLabel.text = "Auth Domain · $host"
                 popupOverlayRoot.visibility = View.VISIBLE
                 view.visibility = View.VISIBLE
                 view.isFocusable = true
@@ -2015,7 +2015,7 @@ class AccountWebActivity : AppCompatActivity() {
             AccountSessionCoordinator.emitExternalAuthUnavailable(
                 spec.switchSeq,
                 spec.viewInstanceId,
-                "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
+                "Google OAuth requires the system browser by policy. Please sign in with email/phone, or use \"Import Cookies\" in Account Settings.",
             )
             return true
         }
@@ -2087,7 +2087,7 @@ class AccountWebActivity : AppCompatActivity() {
                 )
             }
             else -> {
-                showDownloadStatus("暂不支持此下载链接协议", canOpen = false, showDir = false, isError = true, autoHide = true)
+                showDownloadStatus("Unsupported download URL scheme", canOpen = false, showDir = false, isError = true, autoHide = true)
             }
         }
     }
@@ -2102,7 +2102,7 @@ class AccountWebActivity : AppCompatActivity() {
         refererUrl: String?,
         profileCookieManager: android.webkit.CookieManager?,
     ) {
-        showDownloadStatus("正在下载：$initialName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus("Downloading: $initialName…", canOpen = false, showDir = false, isError = false, autoHide = false)
         downloadExecutor.execute {
             var conn: HttpURLConnection? = null
             try {
@@ -2112,7 +2112,7 @@ class AccountWebActivity : AppCompatActivity() {
                 for (hop in 0 until 10) {
                     val scheme = currentUrl.protocol.lowercase()
                     if (scheme != "https" && scheme != "http") {
-                        throw IllegalArgumentException("不支持的下载地址协议")
+                        throw IllegalArgumentException("Unsupported download URL protocol")
                     }
                     val c = (currentUrl.openConnection() as HttpURLConnection).apply {
                         connectTimeout = 20_000
@@ -2139,17 +2139,17 @@ class AccountWebActivity : AppCompatActivity() {
                     ) {
                         val loc = c.getHeaderField("Location")
                         c.disconnect()
-                        if (loc.isNullOrBlank()) throw IllegalStateException("下载重定向缺少目标地址")
+                        if (loc.isNullOrBlank()) throw IllegalStateException("Download redirect missing target URL")
                         currentUrl = URL(currentUrl, loc)
                         continue
                     }
                     activeConn = c
                     break
                 }
-                conn = activeConn ?: throw IllegalStateException("下载重定向次数过多")
+                conn = activeConn ?: throw IllegalStateException("Too many download redirects")
                 val status = conn.responseCode
                 if (status !in 200..299) {
-                    throw IllegalStateException("服务器返回错误状态（HTTP $status）")
+                    throw IllegalStateException("Server returned error status (HTTP $status)")
                 }
                 val contentDisp = conn.getHeaderField("Content-Disposition")
                 val serverMime = conn.contentType ?: declaredMime
@@ -2165,7 +2165,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: "网络下载失败")
+                onDownloadFailed(sessionGen, t.message ?: "Network download failed")
             } finally {
                 conn?.disconnect()
             }
@@ -2180,7 +2180,7 @@ class AccountWebActivity : AppCompatActivity() {
     ) {
         val commaIdx = dataUrl.indexOf(',')
         if (commaIdx <= 5) {
-            showDownloadStatus("无效的数据下载链接", canOpen = false, showDir = false, isError = true, autoHide = true)
+            showDownloadStatus("Invalid data download URL", canOpen = false, showDir = false, isError = true, autoHide = true)
             return
         }
         val meta = dataUrl.substring(5, commaIdx)
@@ -2188,7 +2188,7 @@ class AccountWebActivity : AppCompatActivity() {
         val isBase64 = meta.split(';').any { it.trim().equals("base64", ignoreCase = true) }
         val dataMime = meta.substringBefore(';').trim().ifEmpty { declaredMime ?: "application/octet-stream" }
         val fileName = sanitizeDownloadFilename(parseContentDispositionFilename(contentDisposition), dataMime)
-        showDownloadStatus("正在保存：$fileName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus("Saving: $fileName…", canOpen = false, showDir = false, isError = false, autoHide = false)
         downloadExecutor.execute {
             try {
                 val bytes = if (isBase64) {
@@ -2202,7 +2202,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 onDownloadCompleted(sessionGen, saved)
             } catch (t: Throwable) {
-                onDownloadFailed(sessionGen, t.message ?: "保存数据失败")
+                onDownloadFailed(sessionGen, t.message ?: "Failed to save data")
             }
         }
     }
@@ -2223,7 +2223,7 @@ class AccountWebActivity : AppCompatActivity() {
                 fallbackMime = mimeType?.trim().orEmpty(),
             )
         }
-        showDownloadStatus("正在下载：$defaultName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+        showDownloadStatus("Downloading: $defaultName…", canOpen = false, showDir = false, isError = false, autoHide = false)
         val quotedToken = JSONObject.quote(token)
         val quotedUrl = JSONObject.quote(blobUrl)
         val js = """
@@ -2260,7 +2260,7 @@ class AccountWebActivity : AppCompatActivity() {
                   bridge.finishBlobDownload(token, ${if (isPopup) "true" else "false"});
                 } catch (e) {
                   try {
-                    bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : '读取 Blob 文件失败', ${if (isPopup) "true" else "false"});
+                    bridge.failBlobDownload(token, (e && e.message) ? String(e.message) : 'Failed to read Blob file', ${if (isPopup) "true" else "false"});
                   } catch (_) {}
                 }
               })();
@@ -2305,12 +2305,12 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 uiHandler.post {
                     if (activeSessionGeneration.get() == meta.generation) {
-                        showDownloadStatus("正在下载：$resolvedName…", canOpen = false, showDir = false, isError = false, autoHide = false)
+                        showDownloadStatus("Downloading: $resolvedName…", canOpen = false, showDir = false, isError = false, autoHide = false)
                     }
                 }
             } catch (t: Throwable) {
                 tempFile.delete()
-                onDownloadFailed(meta.generation, t.message ?: "无法创建临时下载文件")
+                onDownloadFailed(meta.generation, t.message ?: "Unable to create temporary download file")
             }
         }
 
@@ -2335,7 +2335,7 @@ class AccountWebActivity : AppCompatActivity() {
                         activeBlobSessions.remove(token)
                         runCatching { active.stream.close() }
                         active.tempFile.delete()
-                        onDownloadFailed(active.generation, "文件超过 256MB 大小限制")
+                        onDownloadFailed(active.generation, "File exceeds 256MB size limit")
                         return
                     }
                     active.stream.write(bytes)
@@ -2343,7 +2343,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             } catch (t: Throwable) {
                 abortBlobSession(token)
-                onDownloadFailed(session.generation, t.message ?: "写入下载分片失败")
+                onDownloadFailed(session.generation, t.message ?: "Failed to write download chunk")
             }
         }
 
@@ -2379,7 +2379,7 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     onDownloadCompleted(session.generation, saved)
                 } catch (t: Throwable) {
-                    onDownloadFailed(session.generation, t.message ?: "导出文件失败")
+                    onDownloadFailed(session.generation, t.message ?: "Failed to export file")
                 } finally {
                     session.tempFile.delete()
                 }
@@ -2399,7 +2399,7 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
             if (gen != null) {
-                onDownloadFailed(gen, reason.ifBlank { "下载失败" })
+                onDownloadFailed(gen, reason.ifBlank { "Download failed" })
             }
         }
     }
@@ -2426,7 +2426,7 @@ class AccountWebActivity : AppCompatActivity() {
         val buf = ByteArray(16 * 1024)
         while (true) {
             if (Thread.currentThread().isInterrupted || sessionGen != activeSessionGeneration.get()) {
-                throw InterruptedException("会话已切换")
+                throw InterruptedException("Session switched")
             }
             val n = input.read(buf)
             if (n <= 0) break
@@ -2450,11 +2450,11 @@ class AccountWebActivity : AppCompatActivity() {
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("无法创建系统下载目录文件")
+                ?: throw IllegalStateException("Unable to create file in system Downloads")
             try {
                 resolver.openOutputStream(itemUri, "w")?.use { out ->
                     writer(out)
-                } ?: throw IllegalStateException("无法写入系统下载文件")
+                } ?: throw IllegalStateException("Unable to write to system Downloads file")
                 val doneValues = ContentValues().apply {
                     put(MediaStore.Downloads.IS_PENDING, 0)
                 }
@@ -2541,9 +2541,9 @@ class AccountWebActivity : AppCompatActivity() {
             lastDownloadedUri = saved.openUri
             lastDownloadedMime = saved.mimeType
             lastDownloadedFallbackDir = saved.fallbackDir
-            val prefix = if (saved.publicDownloads) "已保存到「下载」" else "已保存（应用下载目录）"
+            val prefix = if (saved.publicDownloads) "Saved to Downloads" else "Saved (App Downloads)"
             showDownloadStatus(
-                text = "$prefix：${saved.filename}",
+                text = "$prefix: ${saved.filename}",
                 canOpen = saved.openUri != null,
                 showDir = saved.publicDownloads,
                 isError = false,
@@ -2557,7 +2557,7 @@ class AccountWebActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed || sessionGen != activeSessionGeneration.get()) return@post
             lastDownloadedUri = null
             showDownloadStatus(
-                text = "下载失败：$reason",
+                text = "Download failed: $reason",
                 canOpen = false,
                 showDir = false,
                 isError = true,
@@ -2613,7 +2613,7 @@ class AccountWebActivity : AppCompatActivity() {
             }
             if (runCatching { startActivity(generic) }.isFailure) {
                 showDownloadStatus(
-                    text = "暂无可直接打开此格式的应用，请点「下载目录」查看",
+                    text = "No app available to open this format; tap \"Downloads\" to view",
                     canOpen = false,
                     showDir = true,
                     isError = false,
@@ -2639,9 +2639,9 @@ class AccountWebActivity : AppCompatActivity() {
             startActivity(docIntent)
         }.isSuccess
         if (!openedDoc) {
-            val hint = lastDownloadedFallbackDir?.absolutePath ?: "系统「文件管理 -> 下载」"
+            val hint = lastDownloadedFallbackDir?.absolutePath ?: "System Files -> Downloads"
             showDownloadStatus(
-                text = "请前往 $hint 查看已下载文件",
+                text = "Please open $hint to view downloaded files",
                 canOpen = lastDownloadedUri != null,
                 showDir = false,
                 isError = false,
