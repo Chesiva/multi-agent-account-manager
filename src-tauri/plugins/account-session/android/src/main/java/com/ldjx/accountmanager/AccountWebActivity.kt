@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
 import android.content.MutableContextWrapper
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -105,6 +106,10 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    private lateinit var rootView: FrameLayout
+    private lateinit var topBarView: LinearLayout
+    private lateinit var popupHeaderView: LinearLayout
+    private var lastBannerError: Boolean = false
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -976,10 +981,7 @@ class AccountWebActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
-        }
+        applyThemeColors()
 
         onBackPressedDispatcher.addCallback(
             this,
@@ -1007,6 +1009,11 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         bindSessionSpec(resolvedSpec)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyThemeColors()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1048,6 +1055,38 @@ class AccountWebActivity : AppCompatActivity() {
         ).toInt()
     }
 
+    private fun isDarkMode(): Boolean {
+        return (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun applyThemeColors() {
+        val dark = isDarkMode()
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+        rootView.setBackgroundColor(Color.parseColor(if (dark) "#111827" else "#F7F7F7"))
+        topBarView.setBackgroundColor(Color.parseColor(if (dark) "#182030" else "#EDEDED"))
+        headerTitleView.setTextColor(Color.parseColor(if (dark) "#F3F4F6" else "#191919"))
+        popupOverlayRoot.setBackgroundColor(Color.parseColor(if (dark) "#111827" else "#FFFFFF"))
+        popupHeaderView.setBackgroundColor(Color.parseColor(if (dark) "#182030" else "#F2F5FA"))
+        popupDomainLabel.setTextColor(Color.parseColor(if (dark) "#F3F4F6" else "#111827"))
+        downloadBannerRoot.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (dark) "#1E293B" else "#FFFFFF"))
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1), Color.parseColor(if (dark) "#334155" else "#CBD5E1"))
+        }
+        downloadBannerText.setTextColor(
+            Color.parseColor(
+                if (lastBannerError) {
+                    if (dark) "#F87171" else "#B91C1C"
+                } else {
+                    if (dark) "#F3F4F6" else "#111827"
+                }
+            )
+        )
+    }
+
     private fun buildNativeHierarchy() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#F7F7F7"))
@@ -1056,6 +1095,7 @@ class AccountWebActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
+        rootView = root
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1076,6 +1116,7 @@ class AccountWebActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
+        topBarView = topBar
 
         val backBtn = Button(this).apply {
             text = "← Accounts"
@@ -1173,6 +1214,7 @@ class AccountWebActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
+        popupHeaderView = popupHeader
 
         popupDomainLabel = TextView(this).apply {
             text = ""
@@ -2574,9 +2616,17 @@ class AccountWebActivity : AppCompatActivity() {
         autoHide: Boolean,
     ) {
         cancelDownloadBannerTimer()
+        lastBannerError = isError
+        val dark = isDarkMode()
         downloadBannerText.text = text
         downloadBannerText.setTextColor(
-            Color.parseColor(if (isError) "#B91C1C" else "#111827")
+            Color.parseColor(
+                if (isError) {
+                    if (dark) "#F87171" else "#B91C1C"
+                } else {
+                    if (dark) "#F3F4F6" else "#111827"
+                }
+            )
         )
         downloadOpenBtn.visibility = if (canOpen) View.VISIBLE else View.GONE
         downloadDirBtn.visibility = if (showDir) View.VISIBLE else View.GONE
